@@ -319,7 +319,13 @@ class PPUPlatform(NvmlCudaPlatform):
             device = torch.device("cuda", torch.cuda.current_device())
             expert_dtype = resolve_expert_dtype(vllm_config)
             quant_config = vllm_config.quant_config
-            if step5_uses_int8_w8a8(vllm_config):
+            if (
+                getattr(config, "model_type", None) == "glm5_next_text"
+                and quant_config is not None
+                and quant_config.get_name() in ("mxfp4", "compressed-tensors")
+            ):
+                mma_type = "fp4xfp4" if quant_config.get_name() == "mxfp4" else None
+            elif step5_uses_int8_w8a8(vllm_config):
                 parallel = vllm_config.parallel_config
                 if parallel.enable_eplb or parallel.eplb_config.num_redundant_experts:
                     raise ValueError("Step5 INT8 MegaMoE does not support EPLB")
