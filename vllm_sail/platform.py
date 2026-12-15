@@ -282,7 +282,13 @@ class PPUPlatform(NvmlCudaPlatform):
             config = vllm_config.model_config.hf_text_config
             device = torch.device("cuda", torch.cuda.current_device())
             quant_config = vllm_config.quant_config
-            if uses_int8_w8a8(vllm_config):
+            if (
+                getattr(config, "model_type", None) == "glm5_next_text"
+                and quant_config is not None
+                and quant_config.get_name() in ("mxfp4", "compressed-tensors")
+            ):
+                mma_type = "fp4xfp4" if quant_config.get_name() == "mxfp4" else None
+            elif uses_int8_w8a8(vllm_config):
                 if vllm_config.parallel_config.enable_eplb:
                     raise ValueError("SAIL INT8 MegaMoE does not yet support EPLB.")
                 mma_type = mma_type_for_expert_dtype("int8")

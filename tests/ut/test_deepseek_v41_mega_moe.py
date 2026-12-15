@@ -664,6 +664,24 @@ def test_platform_gate_defers_compressed_tensors_format_to_experts(
         assert calls == [(("cuda", 0), 2048, 128, None)]
 
 
+@pytest.mark.parametrize("kind", ["mxfp4", "compressed-tensors"])
+@pytest.mark.parametrize("expert_dtype", [None, "fp8", "int8"])
+def test_glm_platform_gate_uses_native_format_without_exporter_dtype_assumptions(
+    megamoe_platform_gate, kind, expert_dtype
+):
+    gate, config, _, calls = megamoe_platform_gate
+    config.model_config.hf_text_config = SimpleNamespace(
+        model_type="glm5_next_text",
+        hidden_size=4096,
+        moe_intermediate_size=2048,
+        expert_dtype=expert_dtype,
+    )
+    config.quant_config = SimpleNamespace(get_name=lambda: kind)
+    gate(None, config)
+    expected = "fp4xfp4" if kind == "mxfp4" else None
+    assert calls == [(("cuda", 0), 4096, 2048, expected)]
+
+
 @pytest.mark.parametrize("alpha,beta", [(1.7, 0.0), (1.0, 0.5), (0.0, 1.0)])
 def test_fp8_megamoe_rejects_unrepresentable_swiglu(alpha, beta):
     spec = SimpleNamespace(name="swiglu", alpha=alpha, beta=beta, clamp=None)

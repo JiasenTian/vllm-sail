@@ -105,15 +105,17 @@ def mega_moe_kernel_kwargs(mma_type, activation, fast_math):
 
 
 def check_channelwise_expert_projections(
-    quant_config, prefix, num_experts, projections
+    quant_config, prefix, num_experts, projections, *, quant_type="float"
 ):
-    """Require static per-channel FP8 weights and dynamic per-token FP8 inputs."""
+    """Require matching static channel weights and dynamic token inputs."""
     targets = quant_config.target_scheme_map
     if prefix in quant_config.ignore:
         raise ValueError(f"{prefix}: routed experts are ignored by quantization")
 
     if any(
-        name.startswith(("re:", prefix + ".")) or name == prefix
+        name.startswith(("re:", prefix + "."))
+        or name == prefix
+        or prefix.startswith(name + ".")
         for name in targets.keys() | set(quant_config.ignore)
     ):
         from vllm.model_executor.layers.fused_moe import RoutedExperts
@@ -131,6 +133,12 @@ def check_channelwise_expert_projections(
         schemes = ((prefix, targets.get("RoutedExperts", targets.get("Linear"))),)
 
     for name, scheme in schemes:
+        if quant_type is None:
+            weight_spec = (scheme or {}).get("weights")
+            quant_type = getattr(weight_spec, "type", None)
+        if quant_type not in ("float", "int"):
+            raise ValueError(f"{name}: expected FP8 or INT8 routed weights.")
+        precision = "FP8" if quant_type == "float" else "INT8"
         for key, strategy, dynamic in (
             ("weights", "channel", False),
             ("input_activations", "token", True),
@@ -138,7 +146,7 @@ def check_channelwise_expert_projections(
             spec = (scheme or {}).get(key)
             if not (
                 spec is not None
-                and spec.type == "float"
+                and spec.type == quant_type
                 and spec.num_bits == 8
                 and spec.symmetric
                 and spec.strategy == strategy
@@ -147,9 +155,10 @@ def check_channelwise_expert_projections(
                 and spec.group_size is None
             ):
                 raise ValueError(
-                    f"{name}: expected symmetric FP8 {key} with "
+                    f"{name}: expected symmetric {precision} {key} with "
                     f"strategy={strategy} and dynamic={dynamic}."
                 )
+    return quant_type
 
 
 @functools.cache
@@ -181,7 +190,10 @@ def check_mega_moe_supported(
     from vllm_sail.utils.deep_gemm import is_deep_gemm_supported
 
     device_id = device.index or 0
-    device_name = "Zhenwu 810E" if mma_type == "int8xint8" else "Zhenwu M890"
+    if mma_type is None:
+        device_name = "Zhenwu 810E or Zhenwu M890"
+    else:
+        device_name = "Zhenwu 810E" if mma_type == "int8xint8" else "Zhenwu M890"
     if not (current_platform.is_ppu() and is_deep_gemm_supported()):
         raise NotImplementedError(f"SAIL MegaMoE requires {device_name} and DeepGEMM.")
     if mma_type == "int8xint8":
@@ -189,6 +201,12 @@ def check_mega_moe_supported(
         supported = capability is not None and (capability.major, capability.minor) == (
             8,
             0,
+        )
+    elif mma_type is None:
+        capability = current_platform.get_device_capability(device_id=device_id)
+        supported = capability is not None and (
+            (capability.major, capability.minor) == (8, 0)
+            or current_platform.has_device_capability(89, device_id=device_id)
         )
     else:
         supported = current_platform.has_device_capability(89, device_id=device_id)

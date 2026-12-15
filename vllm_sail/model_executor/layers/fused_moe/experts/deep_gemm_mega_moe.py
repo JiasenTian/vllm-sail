@@ -54,6 +54,7 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         max_num_tokens=None,
         prefix="",
         l2_input_scale=None,
+        mma_type=None,
     ):
         if weight_format == MEGA_MOE_MXFP4 and uses_int8_w8a8(vllm_config):
             if vllm_config.parallel_config.enable_eplb:
@@ -68,7 +69,11 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
             text_config = getattr(config, "hf_text_config", None)
             if getattr(text_config, "expert_dtype", "fp4") != "fp4":
                 raise ValueError("MXFP4 MegaMoE requires expert_dtype=fp4.")
-            self.mma_type = mma_type_for_expert_dtype("fp4")
+            self.mma_type = (
+                mma_type_for_expert_dtype("fp4") if mma_type is None else mma_type
+            )
+            if self.mma_type not in ("fp4xfp4", "fp8xfp4", "bf16xfp4"):
+                raise ValueError("MXFP4 MegaMoE requires an FP4 weight MMA mode.")
         else:
             raise ValueError(
                 f"Unsupported SAIL MegaMoE weight format: {weight_format}."
@@ -77,12 +82,16 @@ class PPUDeepGemmMegaMoEExperts(DeepGemmMegaMoEExperts):
         self._kernel_kwargs = mega_moe_kernel_kwargs(
             self.mma_type, activation, fast_math
         )
-        max_local_experts = 127 if self.mma_type == "bf16xfp4" else 128
-        if num_local_experts > max_local_experts:
-            raise ValueError(
-                f"SAIL MegaMoE {self.mma_type} supports at most "
-                f"{max_local_experts} local experts per EP rank."
-            )
+        if self.mma_type == "fp4xfp4":
+            if num_experts > 2048:
+                raise ValueError("SAIL W4A4 MegaMoE supports at most 2048 experts.")
+        else:
+            max_local_experts = 127 if self.mma_type == "bf16xfp4" else 128
+            if num_local_experts > max_local_experts:
+                raise ValueError(
+                    f"SAIL MegaMoE {self.mma_type} supports at most "
+                    f"{max_local_experts} local experts per EP rank."
+                )
         self.l2_input_scale = l2_input_scale
         self.weight_format = weight_format
         self.activation = activation

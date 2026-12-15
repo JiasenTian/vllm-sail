@@ -1,3 +1,4 @@
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -82,4 +83,82 @@ def test_ignored_or_blockwise_projection_on_later_expert_fails(modules, channel_
     with pytest.raises(ValueError, match=excluded):
         check_channelwise_expert_projections(
             config, "layers.3.experts", 2, ("w1", "w2", "w3")
+        )
+
+
+@pytest.mark.parametrize(
+    "quant_type,requested", [("float", None), ("int", None), ("int", "int")]
+)
+def test_channelwise_precision_is_inferred_or_explicit(
+    channel_scheme, quant_type, requested
+):
+    for spec in channel_scheme.values():
+        spec.type = quant_type
+    config = SimpleNamespace(target_scheme_map={"Linear": channel_scheme}, ignore=[])
+    assert (
+        check_channelwise_expert_projections(
+            config,
+            "layers.3.experts",
+            2,
+            ("gate_proj", "up_proj", "down_proj"),
+            quant_type=requested,
+        )
+        == quant_type
+    )
+
+
+@pytest.mark.parametrize("quant_type", ["int", "float"])
+@pytest.mark.parametrize("key", ["weights", "input_activations"])
+def test_auto_precision_rejects_mixed_later_projection(
+    modules, channel_scheme, quant_type, key
+):
+    modules(
+        "vllm.model_executor.layers.fused_moe",
+        RoutedExperts=type("RoutedExperts", (), {}),
+    )
+    for spec in channel_scheme.values():
+        spec.type = quant_type
+    mixed = deepcopy(channel_scheme)
+    mixed[key].type = "float" if quant_type == "int" else "int"
+    changed = "layers.3.experts.1.down_proj"
+    config = SimpleNamespace(
+        target_scheme_map={"Linear": channel_scheme},
+        ignore=[],
+        _add_fused_moe_to_target_scheme_map=lambda: None,
+        get_scheme_dict=lambda layer, name: (
+            mixed if name == changed else channel_scheme
+        ),
+    )
+    config.target_scheme_map[changed] = mixed
+    with pytest.raises(ValueError, match=rf"{changed}:.*{key}"):
+        check_channelwise_expert_projections(
+            config,
+            "layers.3.experts",
+            2,
+            ("gate_proj", "up_proj", "down_proj"),
+            quant_type=None,
+        )
+
+
+@pytest.mark.parametrize(
+    "key,change",
+    [
+        ("weights", {"num_bits": 4}),
+        ("weights", {"symmetric": False}),
+        ("weights", {"strategy": "group", "group_size": 128}),
+        ("weights", {"dynamic": True}),
+        ("input_activations", {"strategy": "tensor"}),
+        ("input_activations", {"dynamic": False}),
+    ],
+)
+def test_auto_int8_keeps_channel_and_token_layout_requirements(
+    channel_scheme, key, change
+):
+    for spec in channel_scheme.values():
+        spec.type = "int"
+    vars(channel_scheme[key]).update(change)
+    config = SimpleNamespace(target_scheme_map={"Linear": channel_scheme}, ignore=[])
+    with pytest.raises(ValueError, match=f"INT8 {key}"):
+        check_channelwise_expert_projections(
+            config, "layers.3.experts", 2, ("w1", "w2", "w3"), quant_type=None
         )
