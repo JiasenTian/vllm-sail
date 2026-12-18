@@ -166,6 +166,54 @@ def test_flashmla_consumer_inventory_against_source_without_vllm_imports(
 _SPARSE_PATCH = "vllm_sail/patch/enhancement/attention/flashmla_sparse_backend.py"
 
 
+@pytest.mark.parametrize(
+    "ppu, pcp, capacity, expected",
+    [
+        (True, True, 8, 16),
+        (True, True, 16, 16),
+        (True, True, 24, 24),
+        (True, False, 8, 8),
+        (False, True, 8, 8),
+    ],
+)
+@pytest.mark.parametrize("pinned", [False, True])
+def test_sparse_pcp_cpu_scratch_covers_both_segments(
+    ppu, pcp, capacity, expected, pinned
+):
+    # The CPU CI environment has no torch. The allocation must preserve
+    # upstream's choice of pinned memory and run only at initialization.
+    lens = SimpleNamespace(
+        numel=lambda: capacity,
+        is_pinned=lambda: pinned,
+        new_empty=Mock(
+            side_effect=lambda shape, **kw: SimpleNamespace(numel=lambda: shape[0])
+        ),
+    )
+
+    def upstream(builder, *args):
+        builder.use_pcp = pcp
+        builder._context_lens_cpu = lens
+
+    init = function(
+        _SPARSE_PATCH,
+        "builder_init",
+        {
+            "_upstream_builder_init": upstream,
+            "current_platform": SimpleNamespace(is_ppu=lambda: ppu),
+            "torch": SimpleNamespace(empty=Mock(), int32=object()),
+            "num_compute_units": lambda index: 8,
+        },
+    )
+    builder = SimpleNamespace()
+    config = SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=8))
+    init(builder, None, [], config, SimpleNamespace(index=0))
+    assert builder._context_lens_cpu.numel() == expected
+    if expected > capacity:
+        lens.new_empty.assert_called_once_with((expected,), pin_memory=pinned)
+    else:
+        lens.new_empty.assert_not_called()
+
+
 def test_sparse_backend_import_registers_fp8_patch(modules, patch_utils_module):
     """Exercise decorators too: extracting function bodies misses startup errors."""
 
