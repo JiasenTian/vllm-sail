@@ -71,3 +71,65 @@ def test_writer_dispatch_and_speculative_padding(q_dtype, skip_insert):
             k.__getitem__.return_value, cache, slots, 128, "ue8m0"
         )
         int8_writer.assert_not_called()
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_pcp_indexer_writes_gathered_keys_and_matching_slots(draft):
+    """An unexpanded MTP draft trims padding, an expanded step keeps it."""
+    ns = SimpleNamespace
+    layer = "model.layers.0.self_attn.indexer.k_cache"
+    slots = ns(shape=(2 if draft else 8,))
+    metadata = ns(
+        slot_mapping=slots,
+        num_decodes=2 if draft else 0,
+        num_prefills=0,
+        num_decode_tokens=2 if draft else 0,
+    )
+    cache, cache_k, cache_slots = object(), object(), object()
+    gather = Mock(return_value=(cache_k, cache_slots))
+    writer = Mock(side_effect=StopIteration)
+    group = Mock(return_value=ns(world_size=2))
+    indexer = function(
+        "vllm_sail/attention/ops/mla_sparse.py",
+        "ppu_sparse_attn_indexer",
+        {
+            "torch": ns(int8="int8"),
+            "get_forward_context": lambda: ns(attn_metadata={layer: metadata}),
+            "_resolve_layer_name": lambda name: name,
+            "DeepseekV32IndexerMetadata": ns,
+            "ops": ns(indexer_k_quant_and_cache=writer),
+            "get_pcp_group": group,
+            "maybe_gather_indexer_k": gather,
+        },
+    )
+    k = MagicMock(shape=(4, 128))
+    with pytest.raises(StopIteration):
+        indexer(
+            ns(shape=(4, 1)),
+            layer,
+            cache,
+            ns(dtype="float8_e4m3fn"),
+            None,
+            k,
+            object(),
+            128,
+            "ue8m0",
+            2,
+            128,
+            32,
+            32,
+            MagicMock(),
+            False,
+            use_pcp=True,
+            pcp_shard_decode_requests=True,
+        )
+    assert group.call_count == int(not draft)
+    k.__getitem__.assert_called_once_with(slice(None, 2 if draft else 4))
+    gather.assert_called_once_with(
+        k.__getitem__.return_value,
+        slots,
+        metadata.num_decode_tokens,
+        True,
+        pcp_shard_decode_requests=True,
+    )
+    writer.assert_called_once_with(cache_k, cache, cache_slots, 128, "ue8m0")
