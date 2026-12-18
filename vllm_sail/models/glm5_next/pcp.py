@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Eager PCP for the text backbone of GLM-5.3-Flash on Zhenwu M890.
+
+MLA queries, Kpool scoring and MoE stay partitioned. KDA is recurrent:
+each PCP peer runs the same causal sequence with its own state replica.
+Only K and gate scores are exchanged for the pooled indexer's writes.
+"""
+
+from __future__ import annotations
+
+from copy import copy
+from dataclasses import dataclass
+
+import torch
+from vllm.forward_context import get_forward_context
+from vllm.models.glm5next.nvidia.model_state import Glm5NextModelState
+from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+from vllm.v1.attention.backends.mla.indexer import (
+    Glm5NextIndexerBackend,
+    KpoolTailBackend,
+)
+from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata, PCPManager
+
+from vllm_sail.models.glm5_next.pcp_layout import CausalLayout, plan_pool_rows
+
+
+class Glm5NextPCPBackend(GDNAttentionBackend):
+    """Only GLM's replicated KDA implementation opts in to PCP."""
+
+    @classmethod
+    def supports_pcp(cls) -> bool:
+        return True
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Batch(PCPBatchMetadata):
+    original: InputBatch
+    tables: tuple[torch.Tensor, ...]
+    slots: torch.Tensor
+    restore: torch.Tensor
+    local: torch.Tensor
+    rank: int
+
+
+class Glm5NextPCPManager(PCPManager):
+    """Carry both views of this batch through the regular MRV2 interface."""
+
+    def prepare_attn(self, input_batch):
+        tables, slots = super().prepare_attn(input_batch)
+        original = self.global_batch
+        meta = input_batch.pcp
+        assert meta is not None
+        assert self._block_tables is not None
+        assert self._global_batch_slot_mappings is not None
+        assert self._hidden_restore_idx is not None
+        assert self._local_gather_idx is not None
+        # PCP's tables use separate storage. The runner's ordinary tables
+        # are available for the unsplit request rows, including idle peers.
+        original_tables = self._block_tables.gather_block_tables(
+            original.idx_mapping, original.num_reqs_after_padding
+        )
+        input_batch.pcp = _Batch(
+            global_num_tokens=meta.global_num_tokens,
+            global_query_lens_np=meta.global_query_lens_np,
+            global_seq_lens_cpu_upper_bound_np=meta.global_seq_lens_cpu_upper_bound_np,
+            original=original,
+            tables=original_tables,
+            slots=self._global_batch_slot_mappings[:, : original.num_tokens],
+            restore=self._hidden_restore_idx,
+            local=self._local_gather_idx,
+            rank=self.pcp_rank,
+        )
+        return tables, slots
+
+
+class _Step(dict):
+    """Keep per-step tensors off the module and out of subsequent dummy runs."""
+
+    layout: CausalLayout | None = None
+
+
+def _causal_group(group):
+    return isinstance(group.kv_cache_spec, MambaSpec) or issubclass(
+        group.backend, KpoolTailBackend
+    )
+
+
+class Glm5NextPCPState(Glm5NextModelState):
+    def prepare_attn(
+        self,
+        input_batch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+    ):
+        # Keep cache group indices stable. Every builder runs exactly once,
+        # so its persistent buffers cannot alias the other view of the batch.
+        local_groups = [
+            [g for g in groups if not _causal_group(g)] for groups in attn_groups
+        ]
+        causal_groups = [
+            [g for g in groups if _causal_group(g)] for groups in attn_groups
+        ]
+        step = _Step()
+        batch = input_batch.pcp
+        if batch is None:
+            # A profiling batch is already unpartitioned. Dummy PCP slots
+            # are expanded, whereas the tail builder only owns max_tokens.
+            original = input_batch
+            tables = block_tables
+            slots = slot_mappings[:, : input_batch.num_tokens]
+        else:
+            if not isinstance(batch, _Batch):
+                raise RuntimeError(
+                    "GLM PCP requires the causal batch from the PCP manager"
+                )
+            original, tables, slots = batch.original, batch.tables, batch.slots
+            rows = plan_pool_rows(
+                original.num_computed_tokens_np,
+                original.num_scheduled_tokens,
+                self.vllm_config.model_config.hf_text_config.index_kpool,
+            )
+            step.layout = CausalLayout(
+                restore=batch.restore,
+                local=batch.local,
+                num_local_tokens=input_batch.num_tokens,
+                positions=original.positions[: original.num_tokens],
+                complete=async_tensor_h2d(rows.complete, device=self.device),
+                edges=async_tensor_h2d(rows.edges, device=self.device),
+            )
+
+        for view, blocks, mapping, groups in (
+            (input_batch, block_tables, slot_mappings, local_groups),
+            (original, tables, slots, causal_groups),
+        ):
+            step.update(
+                super().prepare_attn(
+                    view,
+                    cudagraph_mode,
+                    blocks,
+                    mapping,
+                    groups,
+                    kv_cache_config,
+                    for_capture=for_capture,
+                    ubatch_idx=ubatch_idx,
+                    model_specific_attn_metadata=model_specific_attn_metadata,
+                )
+            )
+
+        # The indexer builder gathers compressed slots in rank-major order.
+        # Restore them once per group for writes. The scorer uses the slot
+        # count for its query bounds and must see only the local, real rows.
+        for groups in local_groups:
+            for group in groups:
+                if not issubclass(group.backend, Glm5NextIndexerBackend):
+                    continue
+                meta = step[group.layer_names[0]]
+                start = 0
+                if step.layout is not None:
+                    meta.sail_pool_slots = meta.slot_mapping.index_select(
+                        0, step.layout.restore
+                    )
+                    start = batch.rank * input_batch.num_tokens_after_padding
+                meta.slot_mapping = meta.slot_mapping[
+                    start : start + input_batch.num_tokens
+                ]
+        return step
+
+
+def causal_kda(forward, layer, hidden_states, positions):
+    metadata = get_forward_context().attn_metadata
+    if metadata is None or (isinstance(metadata, _Step) and metadata.layout is None):
+        return forward(layer, hidden_states, positions)
+    if not isinstance(metadata, _Step):
+        raise RuntimeError("GLM PCP KDA received rank-local recurrent metadata")
+    layout = metadata.layout
+    assert layout is not None
+    output = forward(layer, layout.gather(hidden_states), layout.positions)
+    return layout.scatter(output)
+
+
+def _write_pools(layer, layout, k, gate, ape, pool_size, slots, tail_slots):
+    from vllm.models.glm5next.nvidia.ops import kpool_compress as ops
+
+    # Use one collective per layer. Never branch on the local query count.
+    kg = layout.gather(torch.cat((k, gate), dim=-1))
+    keys, scores = kg.chunk(2, dim=-1)
+    cache = layer.k_cache.kv_cache
+    round_scale = layer.scale_fmt is not None
+    full = layout.complete
+    if full.shape[0]:
+        dest = slots[full[:, -1]].long()
+        ops.kpool_compress_and_write_cache(
+            cache,
+            keys[full],
+            scores[full],
+            ape,
+            dest,
+            pool_size,
+            layer.head_dim,
+            write_mask=dest >= 0,
+            round_scale=round_scale,
+        )
+
+    # The ordered kernel stashes each partial token before a later one can
+    # finish its pool. The same code handles decode and unaligned chunk starts.
+    edges = layout.edges
+    if edges.shape[0]:
+        invalid = edges < 0
+        rows = edges.clamp_min(0)
+        ops.kpool_decode_update_and_maybe_write_cache_batched(
+            cache,
+            layer.tail_cache.kv_cache,
+            tail_slots[rows].masked_fill(invalid, -1),
+            keys[rows],
+            scores[rows],
+            ape,
+            slots[rows].masked_fill(invalid, -1),
+            layout.positions[rows].masked_fill(invalid, -1),
+            pool_size,
+            layer.head_dim,
+            round_scale=round_scale,
+        )
+
+
+def kpool_scorer(layer, k, gate, ape, pool_size):
+    """Write once, then reuse the pinned FP8 scorer with local Q and positions."""
+    metadata = get_forward_context().attn_metadata
+    if metadata is None or layer.skip_k_cache_insert:
+        return layer
+    if not isinstance(metadata, _Step):
+        raise RuntimeError("GLM PCP Kpool requires the causal batch metadata")
+    if metadata.layout is not None:
+        if gate is None or ape is None or layer.tail_cache is None or pool_size <= 1:
+            raise RuntimeError("GLM PCP requires pooled keys, gates and a tail cache")
+        _write_pools(
+            layer,
+            metadata.layout,
+            k,
+            gate,
+            ape,
+            pool_size,
+            metadata[layer.k_cache.prefix].sail_pool_slots,
+            metadata[layer.tail_cache.prefix].slot_mapping,
+        )
+    # The upstream op gates both its prefill and decode writes on this flag.
+    # Do not mutate the live layer, even if the scorer raises.
+    scorer = copy(layer)
+    scorer.skip_k_cache_insert = True
+    return scorer

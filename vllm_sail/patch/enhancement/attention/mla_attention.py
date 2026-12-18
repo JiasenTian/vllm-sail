@@ -17,6 +17,52 @@ from vllm_sail.patch.utils import patch
 
 _MODULE = "vllm.model_executor.layers.attention.mla_attention"
 
+_gather_latent = _mla_attention.maybe_gather_mla_latent_cache_inputs
+
+
+@patch(
+    _MODULE,
+    "maybe_gather_mla_latent_cache_inputs",
+    reason=(
+        "GLM-5.3-Flash NoPE has a zero-width RoPE tensor. Gathering no "
+        "elements then viewing them as (-1, 1, 0) has no inferred row count."
+    ),
+    remove_when="Upstream handles empty RoPE dimensions in PCP latent KV gathering.",
+)
+def _gather_latent_ppu(
+    kv_c_normed,
+    k_pe,
+    slot_mapping,
+    num_decode_tokens,
+    use_pcp,
+    pcp_shard_decode_requests=False,
+):
+    if (
+        use_pcp
+        and num_decode_tokens is not None
+        and k_pe.shape[-1] == 0
+        and _mla_attention.current_platform.is_ppu()
+    ):
+        from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
+
+        assert slot_mapping is not None
+        latent, slots = maybe_gather_indexer_k(
+            kv_c_normed,
+            slot_mapping,
+            num_decode_tokens,
+            use_pcp,
+            pcp_shard_decode_requests=pcp_shard_decode_requests,
+        )
+        return latent, k_pe.new_empty((latent.shape[0], *k_pe.shape[1:])), slots
+    return _gather_latent(
+        kv_c_normed,
+        k_pe,
+        slot_mapping,
+        num_decode_tokens,
+        use_pcp,
+        pcp_shard_decode_requests=pcp_shard_decode_requests,
+    )
+
 
 def _with_target_globals(fn):
     return bind_body(fn, _mla_attention)

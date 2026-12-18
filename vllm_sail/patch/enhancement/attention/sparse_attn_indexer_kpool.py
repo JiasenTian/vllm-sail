@@ -8,7 +8,9 @@ from the package selector ``vllm.models.glm5next.sparse_indexer``, which picks
 class's ``forward_cuda`` calls CUDA DeepGEMM's fp8/fp4 MQA logits and the
 model's fp8 Triton kpool kernels unconditionally.
 
-PPU runs the same layer through a dedicated INT8 module function
+On M890 the FP8 kernels score local queries. PCP writes use causally ordered
+keys and gates before entering that scorer. PPU without native FP8 runs a
+dedicated INT8 module function
 (``vllm_sail.attention.ops.mla_sparse_kpool``) registered as the
 ``ppu_sparse_attn_indexer_kpool`` torch op, mirroring how the shared
 ``SparseAttnIndexer`` is redirected to ``ppu_sparse_attn_indexer``:
@@ -92,8 +94,8 @@ _EXPECTED_CONSUMERS = (
 _FORWARD_PPU_REASON = (
     "PPU implementation of the kpool sparse-attention indexer, calling the "
     "INT8 ppu_sparse_attn_indexer_kpool custom op registered by "
-    "vllm_sail.ops on PPUs without native fp8 (810E/SM80). fp8-capable "
-    "PPUs (890P/SM89) delegate to the upstream fp8 path. Upstream has no "
+    "vllm_sail.ops on PPUs without native fp8 (810E/SM80). On M890, PCP "
+    "writes pooled keys in causal order before local FP8 scoring. Upstream has no "
     "forward_ppu; installed additively and reached through the "
     "custom_op_dispatch patch (enabled path) or the forward_native "
     "redirect (disabled path). The INT8 path rejects PCP and DCP before "
@@ -206,7 +208,16 @@ def forward_ppu(
         }
         if "topk_backend" in _UPSTREAM_FORWARD_CUDA_KEYS:
             upstream_kwargs["topk_backend"] = topk_backend
-        return self.forward_cuda(
+        scorer = self
+        parallel = getattr(self, "_parallel_config", None)
+        if (
+            current_platform.is_ppu()
+            and getattr(parallel, "prefill_context_parallel_size", 1) > 1
+        ):
+            from vllm_sail.models.glm5_next.pcp import kpool_scorer
+
+            scorer = kpool_scorer(self, k, gate_score, compress_ape, index_kpool)
+        return scorer.forward_cuda(
             hidden_states, q_quant, k, weights, **upstream_kwargs
         )
 
@@ -277,7 +288,11 @@ def forward_native(
     positions: torch.Tensor | None = None,
     topk_backend: str = "auto",
 ):
-    if current_platform.is_ppu() and not current_platform.supports_fp8():
+    parallel = getattr(self, "_parallel_config", None)
+    if current_platform.is_ppu() and (
+        not current_platform.supports_fp8()
+        or getattr(parallel, "prefill_context_parallel_size", 1) > 1
+    ):
         return self.forward_ppu(
             hidden_states,
             q_quant,

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the actual registered INT8 guard and unchanged fp8 delegation."""
+"""Exercise INT8 guards and FP8 routing for local and parallel Kpool."""
 
 from types import SimpleNamespace as NS
 
@@ -394,6 +394,10 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
             pcp_layer.forward_ppu if enabled else pcp_layer.forward_native
         )
         if fp8:
+            from unittest.mock import Mock
+
+            select_scorer = Mock(return_value=pcp_layer)
+            modules("vllm_sail.models.glm5_next.pcp", kpool_scorer=select_scorer)
             assert (
                 getattr(pcp_layer, method)(
                     hidden,
@@ -407,6 +411,7 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
                 )
                 == "upstream"
             )
+            select_scorer.assert_called_once_with(pcp_layer, k, gate, ape, 2)
             assert calls == [("upstream", common + ("triton", 0, 1, 1, "fp32"))]
         else:
             with pytest.raises(
