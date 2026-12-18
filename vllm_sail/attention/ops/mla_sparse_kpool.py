@@ -267,6 +267,21 @@ def _pool_weighted(
     return (acc / denom).to(torch.bfloat16)
 
 
+def write_complete_int8_pools(
+    cache: torch.Tensor,
+    keys: torch.Tensor,
+    gates: torch.Tensor,
+    ape: torch.Tensor,
+    slots: torch.Tensor,
+    pool_size: int,
+    head_dim: int,
+) -> None:
+    """Write already grouped PCP pools in the same layout as ordinary INT8."""
+    pooled = _pool_weighted(keys, gates, ape, pool_size)
+    values, scales = per_token_group_quant_int8(rotate128(pooled), head_dim)
+    _scatter_int8_cache(cache, values, scales, slots)
+
+
 def _kpool_compress_insert_int8(
     k: torch.Tensor,
     gate_score: torch.Tensor,

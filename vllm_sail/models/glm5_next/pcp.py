@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Eager PCP for the text backbone of GLM-5.3-Flash on Zhenwu M890.
+"""Eager PCP for the text backbone of GLM-5.3-Flash on M890 and 810E.
 
 MLA queries, Kpool scoring and MoE stay partitioned. KDA is recurrent:
 each PCP peer runs the same causal sequence with its own state replica.
@@ -187,18 +187,37 @@ def causal_kda(forward, layer, hidden_states, positions):
     return layout.scatter(output)
 
 
-def _write_pools(layer, layout, k, gate, ape, pool_size, slots, tail_slots):
-    from vllm.models.glm5next.nvidia.ops import kpool_compress as ops
+def _write_pools(
+    layer, layout, k, gate, ape, pool_size, slots, tail_slots, *, int8=False
+):
+    if int8:
+        from vllm_sail.attention.ops.mla_sparse_kpool import (
+            _decode_update_torch as write_edges,
+        )
+        from vllm_sail.attention.ops.mla_sparse_kpool import (
+            write_complete_int8_pools as write_full,
+        )
+
+        # The INT8 scatter masks negative slots and uses FP32 scales.
+        options = {}
+    else:
+        from vllm.models.glm5next.nvidia.ops.kpool_compress import (
+            kpool_compress_and_write_cache as write_full,
+        )
+        from vllm.models.glm5next.nvidia.ops.kpool_compress import (
+            kpool_decode_update_and_maybe_write_cache_batched as write_edges,
+        )
+
+        options = {"round_scale": layer.scale_fmt is not None}
 
     # Use one collective per layer. Never branch on the local query count.
     kg = layout.gather(torch.cat((k, gate), dim=-1))
     keys, scores = kg.chunk(2, dim=-1)
     cache = layer.k_cache.kv_cache
-    round_scale = layer.scale_fmt is not None
     full = layout.complete
     if full.shape[0]:
         dest = slots[full[:, -1]].long()
-        ops.kpool_compress_and_write_cache(
+        write_full(
             cache,
             keys[full],
             scores[full],
@@ -206,8 +225,7 @@ def _write_pools(layer, layout, k, gate, ape, pool_size, slots, tail_slots):
             dest,
             pool_size,
             layer.head_dim,
-            write_mask=dest >= 0,
-            round_scale=round_scale,
+            **({} if int8 else {"write_mask": dest >= 0, **options}),
         )
 
     # The ordered kernel stashes each partial token before a later one can
@@ -216,7 +234,7 @@ def _write_pools(layer, layout, k, gate, ape, pool_size, slots, tail_slots):
     if edges.shape[0]:
         invalid = edges < 0
         rows = edges.clamp_min(0)
-        ops.kpool_decode_update_and_maybe_write_cache_batched(
+        write_edges(
             cache,
             layer.tail_cache.kv_cache,
             tail_slots[rows].masked_fill(invalid, -1),
@@ -227,12 +245,12 @@ def _write_pools(layer, layout, k, gate, ape, pool_size, slots, tail_slots):
             layout.positions[rows].masked_fill(invalid, -1),
             pool_size,
             layer.head_dim,
-            round_scale=round_scale,
+            **options,
         )
 
 
-def kpool_scorer(layer, k, gate, ape, pool_size):
-    """Write once, then reuse the pinned FP8 scorer with local Q and positions."""
+def kpool_scorer(layer, k, gate, ape, pool_size, *, int8=False):
+    """Write once, then use the device scorer with local Q and positions."""
     metadata = get_forward_context().attn_metadata
     if metadata is None or layer.skip_k_cache_insert:
         return layer
@@ -250,6 +268,7 @@ def kpool_scorer(layer, k, gate, ape, pool_size):
             pool_size,
             metadata[layer.k_cache.prefix].sail_pool_slots,
             metadata[layer.tail_cache.prefix].slot_mapping,
+            int8=int8,
         )
     # The upstream op gates both its prefill and decode writes on this flag.
     # Do not mutate the live layer, even if the scorer raises.

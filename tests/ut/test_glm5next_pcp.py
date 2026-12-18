@@ -24,7 +24,7 @@ def test_pool_plan_keeps_requests_separate(size):
     expected = []
     edges = []
     offset = 0
-    for start, length in zip(starts.tolist(), lengths.tolist()):
+    for start, length in zip(starts.tolist(), lengths.tolist(), strict=False):
         pools = {}
         for i in range(length):
             pools.setdefault((start + i) // size, []).append(offset + i)
@@ -77,9 +77,15 @@ def test_restore_and_scatter_match_pcp_rank_padding(modules, idle):
     assert gather.call_count == 1
 
 
-def test_fp8_write_keeps_pool_boundaries_and_tail_padding(modules):
+@pytest.mark.parametrize("int8", [False, True])
+def test_pool_write_keeps_boundaries_and_tail_padding(modules, int8):
     torch = pytest.importorskip("torch")
     compress, update = Mock(), Mock()
+    modules(
+        "vllm_sail.attention.ops.mla_sparse_kpool",
+        write_complete_int8_pools=compress,
+        _decode_update_torch=update,
+    )
     modules(
         "vllm.models.glm5next.nvidia.ops.kpool_compress",
         kpool_compress_and_write_cache=compress,
@@ -103,7 +109,11 @@ def test_fp8_write_keeps_pool_boundaries_and_tail_padding(modules):
         head_dim=1,
     )
     write = function(RUNTIME, "_write_pools", {"torch": torch})
-    write(layer, layout, rows, rows + 100, "ape", 4, slots, rows.flatten() + 10)
+    write(
+        layer, layout, rows, rows + 100, "ape", 4, slots, rows.flatten() + 10, int8=int8
+    )
+    assert ("write_mask" in compress.call_args.kwargs) == (not int8)
+    assert ("round_scale" in update.call_args.kwargs) == (not int8)
     assert compress.call_args.args[1].flatten().tolist() == [1, 2, 3, 4]
     assert compress.call_args.args[2].flatten().tolist() == [101, 102, 103, 104]
     assert compress.call_args.args[4].tolist() == [22]
@@ -189,7 +199,9 @@ def runtime(modules):
     )
     modules("vllm.v1.kv_cache_interface", MambaSpec=type("Mamba", (), {}))
     modules("vllm.v1.worker.gpu.input_batch", InputBatch=object)
-    modules("vllm.v1.worker.gpu.pcp_manager", PCPBatchMetadata=object, PCPManager=object)
+    modules(
+        "vllm.v1.worker.gpu.pcp_manager", PCPBatchMetadata=object, PCPManager=object
+    )
     modules(
         "vllm_sail.models.glm5_next.pcp_layout",
         CausalLayout=CausalLayout,
@@ -198,7 +210,9 @@ def runtime(modules):
     return load_patch(RUNTIME), context
 
 
-def test_split_metadata_retains_cache_group_ids_and_rank_one_slots(runtime, monkeypatch):
+def test_split_metadata_retains_cache_group_ids_and_rank_one_slots(
+    runtime, monkeypatch
+):
     mod, _ = runtime
     state = mod.Glm5NextPCPState()
     state.device = "cpu"
@@ -287,7 +301,7 @@ def test_kpool_writes_once_and_scoring_keeps_local_q(runtime, monkeypatch):
     layout = ctx.attn_metadata.layout = object()
     scorer = mod.kpool_scorer(op, "keys", "gates", "ape", 4)
     write.assert_called_once_with(
-        op, layout, "keys", "gates", "ape", 4, "ordered", "ring"
+        op, layout, "keys", "gates", "ape", 4, "ordered", "ring", int8=False
     )
     assert scorer.skip_k_cache_insert and not op.skip_k_cache_insert
     assert scorer.k_cache is op.k_cache and scorer.tail_cache is op.tail_cache

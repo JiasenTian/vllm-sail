@@ -28,18 +28,16 @@ def _enabled(config):
 def _check_config(config, supports_mm_inputs):
     p = config.parallel_config
     cache = config.cache_config
-    if not (
-        current_platform.is_device_capability(89) and current_platform.supports_fp8()
-    ):
-        raise NotImplementedError("GLM-5.3-Flash PCP requires Zhenwu M890")
+    fp8 = current_platform.supports_fp8()
+    if not current_platform.is_device_capability(89 if fp8 else 80):
+        raise NotImplementedError("GLM-5.3-Flash PCP requires M890 FP8 or 810E INT8")
     if (
-        p.tensor_parallel_size != 1
-        or p.pipeline_parallel_size != 1
+        p.pipeline_parallel_size != 1
         or p.decode_context_parallel_size != 1
         or p.use_ubatching
     ):
         raise NotImplementedError(
-            "GLM-5.3-Flash PCP requires TP=PP=DCP=1 without microbatching"
+            "GLM-5.3-Flash PCP requires PP=DCP=1 without microbatching"
         )
     if not config.model_config.enforce_eager or supports_mm_inputs:
         raise NotImplementedError(

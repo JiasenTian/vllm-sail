@@ -20,9 +20,7 @@ class PoolRows:
     edges: np.ndarray
 
 
-def plan_pool_rows(
-    starts: np.ndarray, lengths: np.ndarray, pool_size: int
-) -> PoolRows:
+def plan_pool_rows(starts: np.ndarray, lengths: np.ndarray, pool_size: int) -> PoolRows:
     """Separate parallel full pools from ordered updates of the tail ring.
 
     A request can finish a pool begun in an earlier step and start another

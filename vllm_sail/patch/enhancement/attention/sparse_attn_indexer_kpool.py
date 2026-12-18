@@ -98,9 +98,8 @@ _FORWARD_PPU_REASON = (
     "writes pooled keys in causal order before local FP8 scoring. Upstream has no "
     "forward_ppu; installed additively and reached through the "
     "custom_op_dispatch patch (enabled path) or the forward_native "
-    "redirect (disabled path). The INT8 path rejects PCP and DCP before "
-    "cache access because distributed pool/tail input gathering and "
-    "global top-k merging are not implemented."
+    "redirect (disabled path). PCP uses ordered pool and tail updates on "
+    "both devices. INT8 still rejects DCP before cache access."
 )
 _FORWARD_PPU_REMOVE_WHEN = (
     "upstream's kpool indexer grows a platform hook, or PPU stops overriding this op."
@@ -226,15 +225,6 @@ def forward_ppu(
             "PPU INT8 kpool indexer requires decode context parallel size 1; "
             "distributed cache mapping and global top-k merge are not implemented"
         )
-    # PCP uses rank-local K/gate while supplying a rank-major expanded slot mapping;
-    # INT8 pool and tail writes lack a matching gather, so prefill cu_seq_lens cannot simply be swapped.
-    parallel = getattr(self, "_parallel_config", None)
-    if getattr(parallel, "prefill_context_parallel_size", 1) > 1:
-        raise NotImplementedError(
-            "PPU INT8 kpool indexer requires prefill context parallel size 1; "
-            "PCP pool/tail cache input gathering is not implemented"
-        )
-
     # ``topk_backend`` selects among the CUDA top-k dispatches
     # (cooperative/persistent). The PPU op always uses the ``torch.ops._C``
     # top-k kernels exercised by the DSA INT8 path, so the flag is accepted for
@@ -245,6 +235,11 @@ def forward_ppu(
         raise ValueError(
             "SAIL GLM INT8 indexer_logits_dtype must match the producer weights dtype"
         )
+    parallel = getattr(self, "_parallel_config", None)
+    if getattr(parallel, "prefill_context_parallel_size", 1) > 1:
+        from vllm_sail.models.glm5_next.pcp import kpool_scorer
+
+        self = kpool_scorer(self, k, gate_score, compress_ape, index_kpool, int8=True)
     if isinstance(q_quant, tuple):
         q_values, q_scale = q_quant
     else:
