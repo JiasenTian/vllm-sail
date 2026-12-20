@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_FUSED_NORM_ROPE_ATTN: bool = False
     VLLM_SAIL_PPU_KV_MXFP8: bool = False
     VLLM_SAIL_PPU_KV_NVFP4: bool = False
+    VLLM_SAIL_GLM_SHARDQ: bool = False
     VLLM_SAIL_DEEPEP_LL_MAX_TOKENS: int = 0
     VLLM_SAIL_FUSED_ATTN_PER_TOKEN_SCALE: bool = False
     VLLM_SAIL_CANDIDATE_UPSTREAM_COMMIT: str | None = None
@@ -608,6 +609,16 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
         section="Backend selection",
         default=True,
         description="Use Triton dynamic per-token INT8 activation quantization.",
+    ),
+    _bool_spec(
+        "VLLM_SAIL_GLM_SHARDQ",
+        section="Backend selection",
+        default=False,
+        description=(
+            "Allow GLM-5.3 and GLM-5.3-Flash sparse MLA prefill to shard queries "
+            "across TP ranks on M890 and 810E with BF16 KV. Requires TP > 1, "
+            "PCP = DCP = 1 and sparse_mla_shard_q enabled."
+        ),
     ),
     # DeepEP low-latency deferred recv hook. The hook only pays off on backends
     # that can overlap the deferred receive with other compute; setting this to

@@ -229,6 +229,15 @@ def _forward_impl_body(
         )
         if shardq is not None:
             attn_out = unshard_out(attn_out, shardq, decode_out)
+            # PPU MODIFICATION: begin
+            # Report an actual round trip, not just enabled configuration.
+            if current_platform.is_ppu():
+                logger.info_once(
+                    "PPU ShardQ exchange complete: local query %s, restored output %s",
+                    tuple(mqa_q.shape),
+                    tuple(attn_out.shape),
+                )
+            # PPU MODIFICATION: end
 
         # correct dcp attn_out with lse.
         if self.impl.dcp_world_size > 1 and gathered_context is None:
