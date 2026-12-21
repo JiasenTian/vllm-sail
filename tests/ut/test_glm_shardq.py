@@ -56,10 +56,10 @@ def case(monkeypatch):
         CUDAGraphMode=NS(FULL="FULL"),
         get_current_vllm_config=lambda: config,
         current_platform=platform,
-        envs=NS(VLLM_SAIL_GLM_SHARDQ=True),
         mla=NS(allocate_shardq_buffers=Mock()),
         _init=Mock(),
     )
+    function(PATCH, "_glm_shardq_enabled", ns)
     function(PATCH, "_eligible", ns)
     function(PATCH, "init_mla", ns)
     return NS(layer=layer, config=config, **ns)
@@ -83,23 +83,44 @@ def test_standard_uses_native_workspace_and_indexer(case, tp, cap):
     assert layer.shardq_index_entry_bytes == 128
 
 
+@pytest.mark.parametrize("enabled", [True, False])
 @pytest.mark.parametrize("eligible", [True, False])
-def test_flash_respects_backbone_opt_in(case, eligible):
+def test_flash_respects_public_switch_and_backbone_opt_in(case, eligible, enabled):
+    case.config.attention_config.sparse_mla_shard_q = enabled
     case.config.model_config.hf_text_config.model_type = "glm5_next_text"
     case.layer.qk_rope_head_dim = 0
     case.layer.indexer = None
     case.init_mla(case.layer, shardq_eligible=eligible)
-    assert case.layer.use_shardq is eligible
-    if eligible:
+    assert case.layer.use_shardq is (enabled and eligible)
+    if enabled and eligible:
         case.mla.allocate_shardq_buffers.assert_called_once_with(
             case.config, 8, 512, 512, "bf16", "bf16"
         )
+    else:
+        case.mla.allocate_shardq_buffers.assert_not_called()
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v32", "kimi_k3", "hy_v4", None])
+def test_non_glm_does_not_require_glm_layer_attributes(case, model_type):
+    case.config.model_config.hf_text_config = NS(model_type=model_type)
+    layer = NS(use_sparse=True, use_shardq=False)
+    case.init_mla(layer, shardq_eligible=True)
+    case._init.assert_called_once_with(layer, shardq_eligible=True)
+    case.mla.allocate_shardq_buffers.assert_not_called()
+    assert vars(layer) == {"use_sparse": True, "use_shardq": False}
+
+
+def test_native_shardq_keeps_its_workspace_and_indexer(case):
+    case.layer.use_shardq = case.layer.impl.use_shardq = True
+    case.init_mla(case.layer, shardq_eligible=True)
+    case.mla.allocate_shardq_buffers.assert_not_called()
+    assert case.layer.use_shardq and case.layer.impl.use_shardq
+    assert vars(case.layer.indexer.indexer_op.k_cache) == {"head_dim": 128}
 
 
 @pytest.mark.parametrize(
     ("path", "value"),
     [
-        ("envs.VLLM_SAIL_GLM_SHARDQ", False),
         ("current_platform.is_ppu", lambda: False),
         ("current_platform.is_device_capability", lambda cc: cc == 90),
         ("config.parallel_config.prefill_context_parallel_size", 2),
@@ -112,6 +133,11 @@ def test_flash_respects_backbone_opt_in(case, eligible):
         ("config.model_config.dtype", "fp16"),
         ("layer.layer_name", "model.layers.78.self_attn"),
         ("layer.kv_cache_dtype", "fp8_ds_mla"),
+        ("layer.kv_cache_dtype", "nvfp4_ds_mla"),
+        ("layer.kv_cache_dtype", "float16"),
+        ("layer.impl.supports_shardq", False),
+        ("layer.kv_lora_rank", 256),
+        ("layer.qk_rope_head_dim", 0),
         ("layer.hisparse_cache", object()),
         ("layer.impl", object()),
         ("layer.use_sparse", False),
@@ -128,23 +154,38 @@ def test_unsupported_config_keeps_original_path(case, path, value):
     case._init.assert_called_once()
     case.mla.allocate_shardq_buffers.assert_not_called()
     assert not case.layer.use_shardq
+    assert not hasattr(case.layer.impl, "use_shardq")
+    assert vars(case.layer.indexer.indexer_op.k_cache) == {"head_dim": 128}
 
 
 @pytest.mark.parametrize(
-    "ppu,shard,fp8",
+    "model_type,ppu,shard,fp8,enabled,expected",
     [
-        (True, True, False),
-        (True, False, False),
-        (False, True, False),
-        (True, True, True),
+        ("glm_moe_dsa", True, True, False, True, "common"),
+        ("glm5_next_text", True, True, False, True, "common"),
+        ("glm_moe_dsa", True, False, False, True, "upstream"),
+        ("glm5_next_text", False, True, False, True, "upstream"),
+        ("glm_moe_dsa", True, True, True, True, "upstream"),
+        ("glm_moe_dsa", True, True, False, False, "upstream"),
+        ("glm5_next_text", True, True, False, False, "upstream"),
+        ("deepseek_v32", True, True, False, True, "upstream"),
+        ("kimi_k3", True, True, False, True, "upstream"),
+        ("hy_v4", True, True, False, True, "upstream"),
+        (None, True, True, False, True, "upstream"),
     ],
 )
-def test_only_sharded_bf16_skips_fp8_local_builder(ppu, shard, fp8):
+def test_only_glm_sharded_bf16_skips_fp8_local_builder(
+    case, model_type, ppu, shard, fp8, enabled, expected
+):
+    case.config.model_config.hf_text_config.model_type = model_type
+    case.config.attention_config.sparse_mla_shard_q = enabled
+
     class Common:
         def build(self, prefix, metadata):
             return "common", prefix, metadata
 
     class Flash(Common):
+        vllm_config = case.config
         use_shardq = shard
         use_fp8_kv_cache = fp8
 
@@ -152,13 +193,10 @@ def test_only_sharded_bf16_skips_fp8_local_builder(ppu, shard, fp8):
         PATCH,
         "build_metadata",
         dict(
+            _glm_shardq_enabled=case._glm_shardq_enabled,
             FlashMLASparseMetadataBuilder=Flash,
             current_platform=NS(is_ppu=lambda: ppu),
             _build=lambda self, *args: ("upstream", *args),
         ),
     )
-    assert build(Flash(), 12, 34) == (
-        "common" if ppu and shard and not fp8 else "upstream",
-        12,
-        34,
-    )
+    assert build(Flash(), 12, 34) == (expected, 12, 34)

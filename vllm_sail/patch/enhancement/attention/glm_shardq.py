@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt GLM sparse attention into vLLM's TP ShardQ with a BF16 cache on PPU."""
+"""Honor vLLM's sparse_mla_shard_q setting for GLM with BF16 KV on PPU."""
 
 from __future__ import annotations
 
@@ -14,24 +14,33 @@ from vllm.v1.attention.backends.mla.flashmla_sparse import (
     FlashMLASparseMetadataBuilder,
 )
 
-from vllm_sail import envs
 from vllm_sail.patch.utils import patch
 
 _init = mla.MLAAttention.__init__
 _build = FlashMLASparseMetadataBuilder.build
 
 
+def _glm_shardq_enabled(config) -> bool:
+    """Limit both hooks to the two GLM text architectures and BF16."""
+    text = getattr(config.model_config, "hf_text_config", None)
+    return (
+        getattr(text, "model_type", None) in ("glm_moe_dsa", "glm5_next_text")
+        and config.attention_config.sparse_mla_shard_q
+        and config.model_config.dtype == torch.bfloat16
+    )
+
+
 def _eligible(layer, config, shardq_eligible: bool) -> bool:
     """Keep vLLM's TP-only constraints and exclude draft layers."""
+    if not _glm_shardq_enabled(config):
+        return False
     parallel = config.parallel_config
     if (
-        not config.attention_config.sparse_mla_shard_q
-        or parallel.tensor_parallel_size <= 1
+        parallel.tensor_parallel_size <= 1
         or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
         or parallel.use_ubatching
         or config.compilation_config.cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
-        or config.model_config.dtype != torch.bfloat16
         or layer.kv_cache_dtype not in ("auto", "bfloat16")
         or layer.hisparse_cache is not None
         or not isinstance(layer.impl, FlashMLASparseImpl)
@@ -43,7 +52,7 @@ def _eligible(layer, config, shardq_eligible: bool) -> bool:
     text = config.model_config.hf_text_config
     if text.model_type == "glm5_next_text":
         return shardq_eligible and layer.qk_rope_head_dim == 0
-    if text.model_type != "glm_moe_dsa" or layer.qk_rope_head_dim != 64:
+    if layer.qk_rope_head_dim != 64:
         return False
 
     # The legacy GLM DSA wrapper does not pass shardq_eligible. Its draft
@@ -58,8 +67,8 @@ def _eligible(layer, config, shardq_eligible: bool) -> bool:
     "MLAAttention.__init__",
     reason=(
         "On PPU BF16 sparse MLA pads local query heads to 64. TP ShardQ can "
-        "use those heads for different tokens, but upstream requires an FP8 "
-        "KV cache and the legacy GLM DSA wrapper never opts in."
+        "use those heads for different tokens, but upstream FlashMLA requires "
+        "quantized KV and the legacy GLM DSA wrapper never opts in."
     ),
     remove_when="upstream supports GLM DSA and GLM5Next BF16 ShardQ on PPU.",
 )
@@ -68,7 +77,6 @@ def init_mla(self, *args, **kwargs):
     _init(self, *args, **kwargs)
     if (
         not current_platform.is_ppu()
-        or not envs.VLLM_SAIL_GLM_SHARDQ
         or self.use_shardq
         or not self.use_sparse
         or not (
@@ -113,6 +121,11 @@ def init_mla(self, *args, **kwargs):
 )
 @wraps(_build)
 def build_metadata(self, *args, **kwargs):
-    if current_platform.is_ppu() and self.use_shardq and not self.use_fp8_kv_cache:
+    if (
+        current_platform.is_ppu()
+        and self.use_shardq
+        and not self.use_fp8_kv_cache
+        and _glm_shardq_enabled(self.vllm_config)
+    ):
         return super(FlashMLASparseMetadataBuilder, self).build(*args, **kwargs)
     return _build(self, *args, **kwargs)

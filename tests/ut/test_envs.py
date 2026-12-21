@@ -68,7 +68,6 @@ BOOL_DEFAULTS = {
     "FUSED_NORM_ROPE_ATTN": False,
     "PPU_KV_MXFP8": False,
     "PPU_KV_NVFP4": False,
-    "GLM_SHARDQ": False,
     "FUSED_ATTN_PER_TOKEN_SCALE": False,
 }
 INT_DEFAULTS = {
