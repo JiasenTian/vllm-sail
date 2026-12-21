@@ -1999,6 +1999,72 @@ def test_fast_sanity_stream_policy_checks_token_budget(value) -> None:
         ppu_recipe.validate_policy_structure(policy, context="test policy")
 
 
+@pytest.mark.parametrize("value", [False, 0, 65537, "8192"])
+def test_fast_sanity_checks_long_prefill_budget(value):
+    policy = yaml.safe_load((POLICY_DIR / "models" / "glm-5.3.yaml").read_text())
+    policy["tiers"]["fast_sanity"]["probe"]["long_prefill_tokens"] = value
+    with pytest.raises(ppu_recipe.ValidationError, match="long_prefill_tokens"):
+        ppu_recipe.validate_policy_structure(policy, context="test policy")
+
+
+@pytest.mark.parametrize("model", ["GLM-5.3", "GLM-5.3-Flash"])
+def test_glm_fast_sanity_runs_short_then_long_on_same_server(
+    tmp_path, monkeypatch, model
+):
+    calls = []
+
+    def respond(req, timeout):
+        calls.append((req.selector, json.loads(req.data)))
+        if req.selector == "/v1/chat/completions":
+            result = {"choices": [{"message": {"content": "42"}}]}
+        else:
+            result = {
+                "choices": [{"token_ids": [0], "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 8192, "completion_tokens": 1},
+            }
+        return BytesIO(json.dumps(result).encode())
+
+    monkeypatch.setattr(ppu_recipe_runner, "urlopen", respond)
+    monkeypatch.setattr(ppu_recipe_runner, "_launch_resolved_server", Mock())
+    monkeypatch.setattr(ppu_recipe_runner, "_wait_server_ready", Mock(return_value=1.0))
+    monkeypatch.setattr(ppu_recipe_runner, "_stop_server", Mock())
+    result = ppu_recipe_runner.run_fast_sanity(
+        recipe_path=RECIPES_DIR / "zai-org" / f"{model}.yaml",
+        policy_path=POLICY_DIR / "models" / f"{model.lower()}.yaml",
+        results_dir=tmp_path,
+        parser_mode="skip",
+        layer_mode="full",
+    )
+    assert result["status"] == "pass"
+    assert [url for url, _ in calls] == ["/v1/chat/completions", "/v1/completions"]
+    body = calls[1][1]
+    assert body["model"] == calls[0][1]["model"]
+    assert len(body["prompt"]) == 8192
+    assert all(type(t) is int for t in body["prompt"])
+    assert body["max_tokens"] == 1 and body["return_token_ids"]
+    assert result["attempts"][0]["long_prefill"]["prompt_tokens"] == 8192
+
+
+@pytest.mark.parametrize(
+    "tokens,ids,reason",
+    [(2048, [1], "length"), (8192, [], "length"), (8192, [1], "error")],
+)
+def test_long_prefill_rejects_incomplete_results(monkeypatch, tokens, ids, reason):
+    response = {
+        "choices": [{"token_ids": ids, "finish_reason": reason}],
+        "usage": {"prompt_tokens": tokens, "completion_tokens": 1},
+    }
+    monkeypatch.setattr(
+        ppu_recipe_runner,
+        "urlopen",
+        lambda *a, **kw: BytesIO(json.dumps(response).encode()),
+    )
+    with pytest.raises(RuntimeError, match="long prefill"):
+        ppu_recipe_runner._send_long_prefill_probe(
+            port=9985, served_name="test", tokens=8192
+        )
+
+
 def _stream_event(delta, finish=None):
     chunk = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
     return f"data: {json.dumps(chunk)}\r\n\r\n".encode()

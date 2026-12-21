@@ -5648,6 +5648,12 @@ def validate_policy_structure(
             probe_context = f"{context}.tiers.fast_sanity.probe"
             if not isinstance(fs["probe"], dict):
                 raise ValidationError(f"{probe_context} must be mapping")
+            if "long_prefill_tokens" in fs["probe"]:
+                tokens = fs["probe"]["long_prefill_tokens"]
+                if type(tokens) is not int or not 1 <= tokens <= 65536:
+                    raise ValidationError(
+                        f"{probe_context}.long_prefill_tokens must be an integer in [1, 65536]"
+                    )
             if "stream" in fs["probe"]:
                 stream_context = f"{probe_context}.stream"
                 stream = _check_keys(
