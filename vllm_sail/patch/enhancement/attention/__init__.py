@@ -33,6 +33,8 @@ from vllm_sail.patch.enhancement.attention import (
     gdn_decode,  # noqa: F401
     kda,  # noqa: F401
     glm5next_kda,  # noqa: F401
+    glm5next_pcp,  # noqa: F401
+    glm_pcp_graph,  # noqa: F401
     flash_attn,  # noqa: F401
     flashmla_ops,  # noqa: F401
     flashmla_backend,  # noqa: F401

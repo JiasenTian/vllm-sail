@@ -11,6 +11,7 @@ PPU-gated sparse FlashMLA adaptations:
   ``max_num_sm_parts`` on PPU ("PPU uses full SM count"). That value only feeds
   the ``tile_scheduler_metadata_buffer`` allocation, so the upstream ``__init__``
   runs first and the buffer is re-allocated with the PPU size afterwards.
+  PCP also needs room for two context-length rows per scheduled request.
 * ``FlashMLASparseImpl._fp8_flash_mla_kernel`` passes the native query head
   count to the PPU kernel instead of allocating and computing zero-padded
   64/128-head queries. Metadata construction retains its upstream DCP checks;
@@ -155,11 +156,12 @@ def supports_combination(
         "PPU uses the full SM count for max_num_sm_parts (the fork: 'PPU uses "
         "full SM count') instead of the SM90/SM100 formulas. The value only "
         "sizes tile_scheduler_metadata_buffer, so this delegates to upstream and "
-        "re-allocates that buffer on PPU."
+        "re-allocates that buffer on PPU. PCP splits a prefill into up to two "
+        "rows per rank, exceeding the upstream request-sized CPU scratch."
     ),
     remove_when=(
-        "upstream grows a PPU branch in the max_num_sm_parts formula, or the "
-        "PPU scheduler stops needing the full SM count."
+        "Upstream sizes PCP context lengths for both segments and its tile "
+        "scheduler allocation covers the full PPU SM count."
     ),
 )
 def builder_init(
@@ -171,6 +173,16 @@ def builder_init(
 ) -> None:
     _upstream_builder_init(self, kv_cache_spec, layer_names, vllm_config, device)
     if current_platform.is_ppu():
+        if self.use_pcp:
+            # MRV2's PCPManager may assign both a leading and a trailing
+            # segment of each request to this rank. Never resize a slice
+            # in torch.subtract(out=...) while building chunked metadata.
+            rows = 2 * vllm_config.scheduler_config.max_num_seqs
+            lens = self._context_lens_cpu
+            if lens.numel() < rows:
+                self._context_lens_cpu = lens.new_empty(
+                    (rows,), pin_memory=lens.is_pinned()
+                )
         sm_count = num_compute_units(device.index)
         self.tile_scheduler_metadata_buffer = torch.empty(
             # TileSchedulerMetaDataSize = 8

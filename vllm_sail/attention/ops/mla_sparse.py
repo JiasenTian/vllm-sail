@@ -4,6 +4,7 @@
 import torch
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.distributed.parallel_state import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -16,6 +17,7 @@ from vllm.v1.attention.backends.mla.indexer import (
     DeepseekV32IndexerMetadata,
 )
 from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
+from vllm.v1.attention.ops.pcp import maybe_gather_indexer_k
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_sail.utils.deep_select import (
@@ -183,6 +185,8 @@ def ppu_sparse_attn_indexer(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    use_pcp: bool = False,
+    pcp_shard_decode_requests: bool = False,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     attn_metadata = get_forward_context().attn_metadata
@@ -230,6 +234,8 @@ def ppu_sparse_attn_indexer(
             candidate_block_size,
             candidate_write,
             topk_backend,
+            use_pcp,
+            pcp_shard_decode_requests,
         )
     attn_metadata_narrowed = attn_metadata[k_cache_prefix]
     assert isinstance(attn_metadata_narrowed, DeepseekV32IndexerMetadata)
@@ -248,11 +254,25 @@ def ppu_sparse_attn_indexer(
     # During speculative decoding, k may be padded to the CUDA graph batch
     # size while slot_mapping only covers actual tokens. Truncate k to avoid
     # out-of-bounds reads in the kernel.
+    # PCP is configured per model, but a replicated draft is not partitioned.
+    # Graph padding can make a local K tensor as long as the global slot map.
+    pcp_partitioned = use_pcp and attn_metadata_narrowed.pcp_partitioned
     num_tokens = slot_mapping.shape[0]
     if k is not None:
+        if pcp_partitioned:
+            num_tokens //= get_pcp_group().world_size
         k = k[:num_tokens]
 
     if not skip_k_cache_insert:
+        if pcp_partitioned:
+            assert k is not None
+            k, slot_mapping = maybe_gather_indexer_k(
+                k,
+                slot_mapping,
+                num_decode_tokens,
+                pcp_partitioned,
+                pcp_shard_decode_requests=pcp_shard_decode_requests,
+            )
         # scale_fmt can be None, but the function expects str
         assert scale_fmt is not None
         assert not use_fp4_cache, "Unfused FP4 Insert is not supported yet"
@@ -635,6 +655,8 @@ def ppu_sparse_attn_indexer_fake(
     candidate_block_size: int = 0,
     candidate_write: bool = False,
     topk_backend: str = "auto",
+    use_pcp: bool = False,
+    pcp_shard_decode_requests: bool = False,
 ) -> torch.Tensor:
     return topk_indices_buffer
 

@@ -1252,6 +1252,7 @@ def test_indexer_forward_does_not_depend_on_model_quantization(
     assert not hasattr(indexer, "_v41_int8_indexer")
 
 
+@pytest.mark.parametrize("pcp", [False, True])
 @pytest.mark.parametrize("dispatch", ["forward_ppu", "forward_native"])
 @pytest.mark.parametrize(
     "dtype,has_scale,fp4_cache",
@@ -1269,6 +1270,7 @@ def test_indexer_forward_does_not_depend_on_model_quantization(
 def test_indexer_wrapper_forwards_inputs_to_custom_op(
     installed,
     sparse_indexer,
+    pcp,
     dispatch,
     dtype,
     has_scale,
@@ -1278,6 +1280,9 @@ def test_indexer_wrapper_forwards_inputs_to_custom_op(
 ):
     if not contract:
         installed.config.quant_config = None
+    parallel = installed.config.parallel_config
+    parallel.prefill_context_parallel_size = 2 if pcp else 1
+    parallel.pcp_shard_decode_requests = pcp
     candidates = object()
     indexer = sparse_indexer.construct(
         use_fp4_cache=fp4_cache,
@@ -1311,6 +1316,8 @@ def test_indexer_wrapper_forwards_inputs_to_custom_op(
             8,
             candidate_write,
             indexer.topk_backend,
+            pcp,
+            pcp,
         )
     ]
 
