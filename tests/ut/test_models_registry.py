@@ -57,6 +57,9 @@ class _RegistrationPlatform:
 
 @pytest.fixture
 def fake_vllm(monkeypatch: pytest.MonkeyPatch) -> _RecordingRegistry:
+    monkeypatch.setattr(
+        "vllm_sail.models.glm_loop.config.register_config", lambda: None
+    )
     registry = _RecordingRegistry()
     module = types.ModuleType("vllm")
     module.__spec__ = importlib.util.spec_from_loader("vllm", loader=None)
@@ -76,6 +79,8 @@ EXPECTED_ARCHITECTURES = {
     "DSparkV41DraftModel",
     "DeepseekV32ForCausalLM",
     "GlmMoeDsaForCausalLM",
+    "GlmLoopForCausalLM",
+    "GlmLoopMTPModel",
     "DeepseekV32MTPModel",
     "MiniMaxM3SparseForCausalLM",
     "MiniMaxM3SparseForConditionalGeneration",
@@ -427,7 +432,7 @@ def test_registration_lands_in_real_registry(real_registry) -> None:
     is_ppu = getattr(current_platform, "is_ppu", None)
     expected = dict(models_pkg._PPU_MODELS)
     if is_ppu is None or not is_ppu():
-        for arch in models_pkg._INKLING2_PPU_MODELS:
+        for arch in models_pkg._INKLING2_PPU_MODELS | models_pkg._GLM_LOOP_PPU_MODELS:
             expected.pop(arch)
     try:
         models_pkg.register_model()

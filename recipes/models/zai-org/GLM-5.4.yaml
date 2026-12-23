@@ -1,0 +1,175 @@
+schema_version: ppu-serving/v1
+meta:
+  title: GLM-5.4
+  provider: GLM
+  architecture: moe
+  tasks:
+    - text
+ppu:
+  framework: vllm
+  visibility: public
+  upstream_schema: vllm-project/recipes@b08ad738
+  assets:
+    model: glm-5.4-mxfp4
+    tokenizer: glm-5.4-mxfp4
+  hf_model_id: placeholder/glm-loop-mxfp4
+  golden_model_key: glm_5_4_mxfp4
+  served_name: glm-5.4-mxfp4
+  topology:
+    kind: single_node
+    nodes: 1
+    devices_per_node: 8
+  default_features:
+    - tool_calling
+    - reasoning
+model:
+  model_id: zai-org/GLM-5.4
+  base_args:
+    - --tensor-parallel-size
+    - "8"
+    - --dtype
+    - bfloat16
+    - --kv-cache-dtype
+    - bfloat16
+    - --enforce-eager
+    - --max-model-len
+    - "65536"
+    - --max-num-batched-tokens
+    - "4096"
+    - --max-num-seqs
+    - "64"
+    - --attention-config
+    - '{"sparse_mla_shard_q":false,"sparse_mla_force_mqa":true}'
+  base_env:
+    VLLM_ENGINE_READY_TIMEOUT_S: "2400"
+features:
+  tool_calling:
+    args:
+      - --enable-auto-tool-choice
+      - --tool-call-parser
+      - glm47
+  reasoning:
+    args:
+      - --reasoning-parser
+      - glm45
+  spec_decoding:
+    default_mode: mtp
+    modes:
+      mtp:
+        args:
+          - --speculative-config
+          - '{"method":"mtp","num_speculative_tokens":2,"index_share_for_mtp_iteration":true}'
+variants:
+  default:
+    label: MXFP4-FP8
+    precision: mxfp4
+    hardware: zhenwu_m890
+    doc_tier: ci_only
+  fp8:
+    label: FP8-Blockwise
+    precision: fp8_block
+    hardware: zhenwu_m890
+    doc_tier: ci_only
+    assets:
+      model: glm-5.4-fp8-block
+      tokenizer: glm-5.4-fp8-block
+    hf_model_id: placeholder/glm-loop-fp8-block
+    golden_model_key: glm_5_4_fp8_block
+    served_name: glm-5.4-fp8-block
+  w8a8_int8:
+    label: W8A8-INT8
+    precision: w8a8_int8
+    hardware: zhenwu_810e
+    doc_tier: ci_only
+    topology:
+      kind: single_node
+      nodes: 1
+      devices_per_node: 16
+    assets:
+      model: glm-5.4-w8a8-int8
+      tokenizer: glm-5.4-w8a8-int8
+    hf_model_id: placeholder/glm-loop-w8a8-int8
+    golden_model_key: glm_5_4_w8a8_int8
+    served_name: glm-5.4-w8a8-int8
+    extra_args:
+      - --tensor-parallel-size
+      - "16"
+presets:
+  prefill:
+    select:
+      features:
+        spec_decoding: false
+    remove_args:
+      - --enforce-eager
+    env:
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+    args:
+      - --max-model-len
+      - auto
+    variant_overrides:
+      default:
+        topology:
+          kind: single_node
+          nodes: 1
+          devices_per_node: 4
+        tp: 4
+      w8a8_int8:
+        args:
+          - --gpu-memory-utilization
+          - "0.95"
+  decode:
+    select:
+      features:
+        spec_decoding: true
+    remove_args:
+      - --enforce-eager
+    env:
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+    args:
+      - --max-model-len
+      - auto
+    variant_overrides:
+      w8a8_int8:
+        args:
+          - --gpu-memory-utilization
+          - "0.90"
+  dp_ep_low_latency:
+    variants: [default, fp8]
+    hardware: zhenwu_m890
+    tp: 1
+    remove_args:
+      - --enforce-eager
+    select:
+      features:
+        spec_decoding: true
+    args:
+      - --max-model-len
+      - auto
+      - --max-num-batched-tokens
+      - "256"
+      - --data-parallel-size
+      - "8"
+      - --enable-expert-parallel
+      - --all2all-backend
+      - deepep_low_latency
+      - --distributed-timeout-seconds
+      - "3600"
+      - --cpu-distributed-timeout-seconds
+      - "3600"
+    env:
+      VLLM_USE_BREAKABLE_CUDAGRAPH: "1"
+      VLLM_SAIL_DEEPEP_LL_MAX_TOKENS: "256"
+notes: >-
+  Text-only GLM Loop settings for single-node device and accuracy validation.
+  Supply the local quantized checkpoint through an assets map and resolve with
+  --cache disabled. All hf_model_id values are placeholders. Zhenwu M890 uses
+  MXFP4 experts with FP8 dense weights at TP8 for baseline and decode and
+  TP4 for prefill. Native FP8 uses TP8 with E4M3 weights in 128x128 blocks
+  and dynamic activation quantization. The GLM-5.3 FP8 reference used
+  channelwise weights. Both M890 variants include the dp_ep_low_latency
+  preset with TP1, DP8 and EP8. Zhenwu 810E uses W8A8 INT8 at TP16.
+  All baselines use eager execution with a 65,536-token context. Named
+  presets use breakable graphs with automatic context sizing.
+  Baseline and prefill disable MTP.
+  Decode and dp_ep_low_latency use two draft tokens and shared indices.
+  KV is BF16 throughout.

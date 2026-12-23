@@ -189,6 +189,7 @@ def _sample_vllm_parser(*, forward: bool = False) -> argparse.ArgumentParser:
     parser.add_argument("--max-model-len")
     parser.add_argument("--max-num-batched-tokens", type=int)
     parser.add_argument("--max-num-seqs", type=int)
+    parser.add_argument("--dtype")
     parser.add_argument("--kv-cache-dtype")
     parser.add_argument("--limit-mm-per-prompt")
     parser.add_argument("--block-size", type=int)
@@ -330,6 +331,7 @@ def test_checked_in_recipes_and_policies_validate_cleanly(monkeypatch) -> None:
         [
             RECIPES_DIR / "zai-org" / "GLM-5.3.yaml",
             RECIPES_DIR / "zai-org" / "GLM-5.3-Flash.yaml",
+            RECIPES_DIR / "zai-org" / "GLM-5.4.yaml",
             RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Flash.yaml",
             RECIPES_DIR / "deepseek-ai" / "DeepSeek-V4-Pro.yaml",
             RECIPES_DIR / "moonshotai" / "Kimi-K2.6.yaml",
@@ -424,6 +426,137 @@ def test_hy4_flash_recipe_is_catalog_only_until_ci_qualification() -> None:
         "## Registered Serving Presets (Benchmark & Disagg Catalog)", 1
     )[1]
     assert "recipes/models/Tencent-Hunyuan/Hy4-flash-FP8.yaml" in catalog
+
+
+@pytest.mark.parametrize(
+    "variant,precision,hardware,preset,tp,max_len",
+    [
+        ("default", "mxfp4", "zhenwu_m890", None, 8, 65536),
+        ("default", "mxfp4", "zhenwu_m890", "prefill", 4, "auto"),
+        ("default", "mxfp4", "zhenwu_m890", "decode", 8, "auto"),
+        ("fp8", "fp8_block", "zhenwu_m890", None, 8, 65536),
+        ("fp8", "fp8_block", "zhenwu_m890", "prefill", 8, "auto"),
+        ("fp8", "fp8_block", "zhenwu_m890", "decode", 8, "auto"),
+        ("w8a8_int8", "w8a8_int8", "zhenwu_810e", None, 16, 65536),
+        ("w8a8_int8", "w8a8_int8", "zhenwu_810e", "prefill", 16, "auto"),
+        ("w8a8_int8", "w8a8_int8", "zhenwu_810e", "decode", 16, "auto"),
+    ],
+)
+def test_glm54_local_text_recipe(
+    tmp_path, variant, precision, hardware, preset, tp, max_len
+):
+    recipe = RECIPES_DIR / "zai-org" / "GLM-5.4.yaml"
+    assets = tmp_path / "assets.yaml"
+    name = "glm-5.4-" + precision.replace("_", "-")
+    checkpoint = str(tmp_path / name)
+    _write_yaml(assets, {name: checkpoint})
+    resolved = ppu_recipe.resolve_recipe(
+        recipe,
+        variant=variant,
+        preset=preset,
+        cache="disabled",
+        assets_map_path=assets,
+        base_env={},
+    )
+    assert resolved["argv"][:3] == ["vllm", "serve", checkpoint]
+    assert resolved["precision"] == precision
+    assert resolved["hardware"] == hardware
+    assert resolved["topology"] == {
+        "kind": "single_node",
+        "nodes": 1,
+        "devices_per_node": tp,
+    }
+    assert resolved["ppu_count"] == tp and resolved["dp_size"] == 1
+    flags = _flag_values(resolved["flags"])
+    assert flags["--tensor-parallel-size"] == str(tp)
+    assert flags["--dtype"] == flags["--kv-cache-dtype"] == "bfloat16"
+    assert "--quantization" not in flags  # Read quantization from the checkpoint.
+    graph = preset is not None
+    assert ("--enforce-eager" not in flags) == graph
+    assert resolved["server_env"].get("VLLM_USE_BREAKABLE_CUDAGRAPH") == (
+        "1" if graph else None
+    )
+    assert "VLLM_SAIL_DEEPEP_LL_MAX_TOKENS" not in resolved["server_env"]
+    assert resolved["argv"].count("--no-enable-prefix-caching") == 1
+    assert "--enable-prefix-caching" not in resolved["argv"]
+    assert flags["--max-model-len"] == str(max_len)
+    if variant == "w8a8_int8" and preset:
+        assert (
+            flags["--gpu-memory-utilization"]
+            == {
+                "prefill": "0.95",
+                "decode": "0.90",
+            }[preset]
+        )
+    else:
+        assert "--gpu-memory-utilization" not in flags
+    assert flags["--max-num-batched-tokens"] == "4096"
+    assert flags["--max-num-seqs"] == "64"
+    assert flags["--tool-call-parser"] == "glm47"
+    assert flags["--reasoning-parser"] == "glm45"
+    assert json.loads(flags["--attention-config"]) == {
+        "sparse_mla_shard_q": False,
+        "sparse_mla_force_mqa": True,
+    }
+    if preset == "decode":
+        assert json.loads(flags["--speculative-config"]) == {
+            "method": "mtp",
+            "num_speculative_tokens": 2,
+            "index_share_for_mtp_iteration": True,
+        }
+    else:
+        assert "--speculative-config" not in flags
+
+
+@pytest.mark.parametrize(
+    "variant,precision", [("default", "mxfp4"), ("fp8", "fp8_block")]
+)
+def test_glm54_single_node_dp8(tmp_path, variant, precision):
+    assets = tmp_path / "assets.yaml"
+    checkpoint = str(tmp_path / "glm")
+    _write_yaml(assets, {"glm-5.4-" + precision.replace("_", "-"): checkpoint})
+    resolved = ppu_recipe.resolve_recipe(
+        RECIPES_DIR / "zai-org" / "GLM-5.4.yaml",
+        variant=variant,
+        preset="dp_ep_low_latency",
+        cache="disabled",
+        assets_map_path=assets,
+        base_env={},
+    )
+    flags = _flag_values(resolved["flags"])
+    assert resolved["argv"][:3] == ["vllm", "serve", checkpoint]
+    assert resolved["hardware"] == "zhenwu_m890"
+    assert resolved["precision"] == precision
+    assert resolved["ppu_count"] == resolved["dp_size"] == 8
+    assert flags["--tensor-parallel-size"] == "1"
+    assert flags["--data-parallel-size"] == "8"
+    assert "--enable-expert-parallel" in flags
+    assert flags["--all2all-backend"] == "deepep_low_latency"
+    assert flags["--distributed-timeout-seconds"] == "3600"
+    assert flags["--cpu-distributed-timeout-seconds"] == "3600"
+    assert flags["--max-model-len"] == "auto"
+    assert resolved["argv"].count("--max-num-batched-tokens") == 1
+    assert flags["--max-num-batched-tokens"] == "256"
+    assert "--enforce-eager" not in flags
+    assert resolved["server_env"]["VLLM_USE_BREAKABLE_CUDAGRAPH"] == "1"
+    assert resolved["server_env"]["VLLM_SAIL_DEEPEP_LL_MAX_TOKENS"] == "256"
+    assert "--no-enable-prefix-caching" in flags
+    assert json.loads(flags["--speculative-config"]) == {
+        "method": "mtp",
+        "num_speculative_tokens": 2,
+        "index_share_for_mtp_iteration": True,
+    }
+
+
+def test_glm54_candidates_are_static_only():
+    def model(include_ci_only):
+        bundle = ppu_recipe.export_recipe_bundle(include_ci_only=include_ci_only)
+        return next(m for m in bundle["models"] if m["model_id"] == "zai-org/GLM-5.4")
+
+    assert not model(False)["variants"]
+    entries = model(True)["entries"]
+    assert len(entries) == 11
+    assert all(e["gate_tiers"] == ["static"] for e in entries)
 
 
 def test_glm53_flash_tp2_recipe_contract_and_default_fast_sanity() -> None:

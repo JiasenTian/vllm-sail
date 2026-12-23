@@ -67,6 +67,11 @@ _REQUIRED_PPU_MODELS: dict[str, str] = {
     "DeepseekV32MTPModel": "vllm.model_executor.models.deepseek_mtp:DeepSeekMTP",
 }
 
+_GLM_LOOP_PPU_MODELS: dict[str, str] = {
+    "GlmLoopForCausalLM": "vllm_sail.models.glm_loop.model:GlmLoopForCausalLM",
+    "GlmLoopMTPModel": "vllm_sail.models.glm_loop.mtp:GlmLoopMTP",
+}
+
 _INKLING2_PPU_MODELS: dict[str, str] = {
     "Inkling2ForConditionalGeneration": (
         "vllm_sail.models.inkling2.model:PPUInkling2ForConditionalGeneration"
@@ -91,6 +96,7 @@ _PPU_MODELS = {
     **_REQUIRED_PPU_MODELS,
     **_OPTIONAL_PPU_MODELS,
     **_INKLING2_PPU_MODELS,
+    **_GLM_LOOP_PPU_MODELS,
 }
 
 _registered = False
@@ -115,7 +121,11 @@ def register_model() -> None:
     # Public registration can precede the PPU predicate patches.
     is_ppu = getattr(current_platform, "is_ppu", None)
     if is_ppu is not None and is_ppu():
+        from vllm_sail.models.glm_loop.config import register_config
+
+        register_config()
         required_models.update(_INKLING2_PPU_MODELS)
+        required_models.update(_GLM_LOOP_PPU_MODELS)
 
     registry_models = getattr(ModelRegistry, "models", None)
     if not isinstance(registry_models, dict):
