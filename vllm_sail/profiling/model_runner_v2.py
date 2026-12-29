@@ -57,6 +57,7 @@ _upstream_execute_model = GPUModelRunner.execute_model
 @patch(
     _UPSTREAM_MODULE,
     "GPUModelRunner.prepare_inputs",
+    allow_wrapping=True,
     reason=(
         "[profiling, opt-in] NVTX `prepare_inputs` range for Model Runner V2, "
         "the counterpart of the V1 `_prepare_inputs` annotation. The wrapper "
@@ -64,6 +65,7 @@ _upstream_execute_model = GPUModelRunner.execute_model
     ),
     remove_when=_REMOVE_WHEN,
 )
+@functools.wraps(_upstream_prepare_inputs)
 @nvtx.annotate("prepare_inputs")
 def prepare_inputs(self, *args, **kwargs):
     return _upstream_prepare_inputs(self, *args, **kwargs)
