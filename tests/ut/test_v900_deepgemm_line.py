@@ -138,12 +138,46 @@ def test_unified_line_binds_ppu0017_entries_and_nulls_legacy_nopad() -> None:
     assert namespace["_deep_gemm_initialized"] is True
 
 
+def test_mixed_only_v900_entries_serve_fp8_with_unpacked_scales() -> None:
+    dense = "ppu0017_fp8_fp4_gemm_nt"
+    masked = "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked"
+    names = LEGACY_NAMES + MODERN_NAMES + (dense, masked)
+    ns, symbols = _run_lazy_init(ppu17=True, renamed=True, package_names=names)
+    assert ns["_fp8_gemm_nt_impl"] is symbols[dense]
+    assert ns["_grouped_masked_impl"] is symbols[masked]
+    fn = function(DEEP_GEMM, "dg_has_renamed_entries", ns)
+    assert fn()
+    for wrapper, impl, count in [
+        ("fp8_gemm_nt", "_fp8_gemm_nt_impl", 3),
+        ("fp8_m_grouped_gemm_nt_masked", "_grouped_masked_impl", 5),
+    ]:
+        ns[impl] = lambda *args, **kwargs: (args, kwargs)
+        call = function(DEEP_GEMM, wrapper, ns)
+        args = tuple(object() for _ in range(count))
+        assert call(*args) == (args, {"disable_ue8m0_cast": True})
+        assert call(*args, disable_ue8m0_cast=False) == (
+            args,
+            {"disable_ue8m0_cast": False},
+        )
+
+
+def test_v900_partial_install_never_binds_generic_dense() -> None:
+    names = MODERN_NAMES + ("ppu0017_m_grouped_fp8_fp4_gemm_nt_fused",)
+    ns, _ = _run_lazy_init(ppu17=True, renamed=True, package_names=names)
+    assert function(DEEP_GEMM, "dg_has_renamed_entries", ns)()
+    assert ns["_fp8_gemm_nt_impl"] is None
+    assert ns["_grouped_masked_impl"] is None
+    ns["has_deep_gemm"] = lambda: False
+    assert not ns["dg_has_renamed_entries"]()
+
+
 def test_v900_pre_rename_line_keeps_generic_modern_names() -> None:
     namespace, symbols = _run_lazy_init(
         ppu17=True, renamed=False, package_names=LEGACY_NAMES + MODERN_NAMES
     )
     apis = namespace["_deep_gemm_apis"]
     assert namespace["_fp8_gemm_nt_impl"] is symbols["fp8_gemm_nt"]
+    assert not function(DEEP_GEMM, "dg_has_renamed_entries", namespace)()
     assert (
         namespace["_bf16_grouped_masked_impl"]
         is symbols["m_grouped_bf16_gemm_nt_masked"]

@@ -396,6 +396,10 @@ def _lazy_init() -> None:
             # Unified line: the conflicting generic entries are legacy-arch
             # only; V900 resolves the ppu0017_* names instead.
             _fp8_gemm_nt_impl = getattr(_dg, "ppu0017_fp8_gemm_nt", None)
+            # Some 1.7 wheels export the mixed E4M3/FP4 entry without
+            # the FP8-only alias. FP8 operands keep their block scales.
+            if not callable(_fp8_gemm_nt_impl):
+                _fp8_gemm_nt_impl = getattr(_dg, "ppu0017_fp8_fp4_gemm_nt", None)
             _bf16_gemm_nt_impl = getattr(_dg, "bf16_gemm_nt", None)
             _bf16_grouped_masked_impl = getattr(
                 _dg, "ppu0017_m_grouped_bf16_gemm_nt_masked", None
@@ -403,6 +407,10 @@ def _lazy_init() -> None:
             _grouped_masked_impl = getattr(
                 _dg, "ppu0017_fp8_m_grouped_gemm_nt_masked", None
             )
+            if not callable(_grouped_masked_impl):
+                _grouped_masked_impl = getattr(
+                    _dg, "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked", None
+                )
         else:
             _fp8_gemm_nt_impl = getattr(_dg, "fp8_gemm_nt", None)
             _bf16_gemm_nt_impl = getattr(_dg, "bf16_gemm_nt", None)
@@ -1667,12 +1675,21 @@ def dg_has_renamed_entries() -> bool:
     narrows the conflicting generic names (``fp8_gemm_nt``, the grouped
     masked/fused/nopad entries) to the legacy architectures. The older 2.6
     line exposes V900 under the generic names and has no ``ppu0017_*``
-    symbols, so probing one renamed entry distinguishes the two lines.
+    symbols. Check both FP8 names and the grouped entry so an incomplete
+    unified installation never selects a legacy-architecture kernel.
     """
     if not has_deep_gemm():
         return False
     _dg = importlib.import_module("deep_gemm")
-    return callable(getattr(_dg, "ppu0017_fp8_gemm_nt", None))
+    return any(
+        callable(getattr(_dg, name, None))
+        for name in (
+            "ppu0017_fp8_gemm_nt",
+            "ppu0017_fp8_fp4_gemm_nt",
+            "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked",
+            "ppu0017_m_grouped_fp8_fp4_gemm_nt_fused",
+        )
+    )
 
 
 def bf16_dense_deepgemm_enabled() -> bool:
