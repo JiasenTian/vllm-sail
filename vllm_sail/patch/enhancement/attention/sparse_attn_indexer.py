@@ -504,5 +504,7 @@ def sparse_attn_indexer_forward_ppu(
         self.candidate_write,
         # PPU MODIFICATION: begin
         self.topk_backend,
+        self.use_pcp,
+        self.pcp_shard_decode_requests,
         # PPU MODIFICATION: end
     )

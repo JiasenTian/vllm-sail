@@ -88,6 +88,9 @@ def _install_mla_patch(modules, namespace, reserve, layer):
     modules(
         "vllm.model_executor.layers.attention.mla_attention",
         MLAAttention=MLAAttention,
+        maybe_gather_mla_latent_cache_inputs=lambda *a, **kw: pytest.fail(
+            "profiling should not gather PCP cache inputs"
+        ),
         _get_kv_b_proj_input_dtype=lambda *args: None,
         **namespace,
     )

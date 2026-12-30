@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the actual registered INT8 guard and unchanged fp8 delegation."""
+"""Exercise INT8 guards and FP8 routing for local and parallel Kpool."""
 
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 
@@ -30,8 +31,10 @@ def kpool(modules):
         modules("vllm_sail.ops")
 
         class Indexer:
-            def forward_native(self, *args, **kwargs):
-                raise AssertionError("INT8 redirect must reach the registered PPU path")
+            def forward_native(self, *args, topk_backend="auto", **kwargs):
+                if not fp8:
+                    raise AssertionError("INT8 must reach the registered PPU path")
+                return "upstream-native", args, topk_backend
 
             def forward_cuda(
                 self,
@@ -79,14 +82,20 @@ def test_int8_dcp_fails_before_accessing_or_mutating_cache(kpool, method):
 
 
 @pytest.mark.parametrize("method", ["forward_ppu", "forward_native"])
-def test_int8_pcp_fails_before_dtype_query_or_cache_access(kpool, method):
+def test_int8_pcp_requires_causal_metadata_before_cache_access(kpool, modules, method):
     cls, calls = kpool()
     layer = cls()
     layer.dcp_world_size = 1
     layer._parallel_config = NS(prefill_context_parallel_size=2)
-    # Omit attributes beyond dtype, Q, cache, and op doubles to prove rejection happens before reading inputs.
-    with pytest.raises(NotImplementedError, match="prefill context parallel size 1"):
-        getattr(layer, method)(*[object() for _ in range(4)])
+    layer.logits_dtype = "fp32"
+
+    def no_layout(*args, int8):
+        assert int8
+        raise RuntimeError("missing PCP layout")
+
+    modules("vllm_sail.models.glm5_next.pcp", kpool_scorer=no_layout)
+    with pytest.raises(RuntimeError, match="missing PCP layout"):
+        getattr(layer, method)(object(), object(), object(), NS(dtype="fp32"))
     assert calls == []
 
 
@@ -183,6 +192,42 @@ def test_fp8_dcp_keeps_upstream_dispatch(kpool):
         "triton",
     )
     assert calls == []
+
+
+def test_fp8_native_keeps_upstream_routing_with_pcp_disabled(kpool):
+    cls, calls = kpool(fp8=True)
+    layer = cls()
+    layer._parallel_config = NS(prefill_context_parallel_size=1)
+    inputs = tuple(object() for _ in range(4))
+    result = layer.forward_native(*inputs, topk_backend="triton")
+    assert result == ("upstream-native", inputs, "triton")
+    assert not calls
+
+
+@pytest.mark.parametrize("method", ["forward_ppu", "forward_native"])
+def test_fp8_pcp_scores_local_queries_after_ordered_pool_write(kpool, modules, method):
+    """The scorer owns the completed cache write, including with CustomOp off."""
+    cls, calls = kpool(fp8=True)
+    layer = cls()
+    layer._parallel_config = NS(prefill_context_parallel_size=2)
+    hidden, q, k, weights, gate, ape, positions = (object() for _ in range(7))
+    score = Mock()
+    prepare = Mock(return_value=NS(forward_cuda=score))
+    modules("vllm_sail.models.glm5_next.pcp", kpool_scorer=prepare)
+
+    kwargs = dict(
+        gate_score=gate,
+        compress_ape=ape,
+        index_kpool=4,
+        positions=positions,
+        topk_backend="triton",
+    )
+    result = getattr(layer, method)(hidden, q, k, weights, **kwargs)
+
+    prepare.assert_called_once_with(layer, k, gate, ape, 4)
+    score.assert_called_once_with(hidden, q, k, weights, **kwargs)
+    assert result is score.return_value
+    assert calls == []  # An FP8-capable PPU must not invoke the INT8 op.
 
 
 @pytest.mark.upstream_source
@@ -384,7 +429,7 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
         with pytest.raises(NotImplementedError, match=r"does not support PCP\+DCP"):
             cls(cache, 128, "ue8m0", 4, 128, 16, 32, output)
     else:
-        # PCP alone is accepted by the real constructor; rejection must come from the installed INT8 dispatch.
+        # Both cache formats must take the causal write before local scoring.
         calls.clear()
         cache_reads.clear()
         pcp_layer = cls(cache, 128, "ue8m0", 4, 128, 16, 32, output, tail_cache=tail)
@@ -393,27 +438,30 @@ def test_real_kpool_constructor_and_installer_preserve_dispatch_contract(
         assert pcp_layer._forward_method == (
             pcp_layer.forward_ppu if enabled else pcp_layer.forward_native
         )
-        if fp8:
-            assert (
-                getattr(pcp_layer, method)(
-                    hidden,
-                    (q, None),
-                    k,
-                    weights,
-                    gate_score=gate,
-                    compress_ape=ape,
-                    positions=positions,
-                    index_kpool=2,
-                )
-                == "upstream"
+        from copy import copy
+        from unittest.mock import Mock
+
+        scorer = copy(pcp_layer)
+        scorer.skip_k_cache_insert = True
+        select_scorer = Mock(return_value=scorer)
+        modules("vllm_sail.models.glm5_next.pcp", kpool_scorer=select_scorer)
+        assert (
+            getattr(pcp_layer, method)(
+                hidden,
+                (q, None),
+                k,
+                weights,
+                gate_score=gate,
+                compress_ape=ape,
+                positions=positions,
+                index_kpool=2,
             )
-            assert calls == [("upstream", common + ("triton", 0, 1, 1, "fp32"))]
-        else:
-            with pytest.raises(
-                NotImplementedError, match="prefill context parallel size 1"
-            ):
-                getattr(pcp_layer, method)(hidden, object(), k, object())
-            assert calls == [] and cache_reads == []
+            == route
+        )
+        kwargs = {} if fp8 else {"int8": True}
+        select_scorer.assert_called_once_with(pcp_layer, k, gate, ape, 2, **kwargs)
+        assert calls == [(route, common[:14] + (True,) + common[15:] + extra)]
+        assert not pcp_layer.skip_k_cache_insert
         assert cache._cache is pcp_layer.k_cache._cache
         assert tail._cache is pcp_layer.tail_cache._cache
 

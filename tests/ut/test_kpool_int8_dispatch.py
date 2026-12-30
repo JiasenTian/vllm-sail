@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -89,6 +89,48 @@ def test_decode_defaults_to_paged_backend(monkeypatch):
     monkeypatch.setenv("VLLM_SAIL_KPOOL_DECODE_LOGITS", "bogus")
     with pytest.raises(ValueError, match="Expected one of"):
         _ = ppu_envs.VLLM_SAIL_KPOOL_DECODE_LOGITS
+
+
+def test_complete_pcp_pools_scatter_rotated_values_and_scales_to_pool_slots():
+    """Two complete pools produce two cache rows, not eight token writes."""
+    from tests.support.source import function
+
+    source = "vllm_sail/attention/ops/mla_sparse_kpool.py"
+    keys, gates, ape = (object() for _ in range(3))
+    slots = [7, 2]
+    cache = Mock(shape=(2, 4, 132))
+    cache.stride.return_value = 4 * 132
+    values, scales = Mock(shape=(2, 128)), Mock(shape=(2, 1))
+    pool, rotate, scatter = Mock(), Mock(), MagicMock()
+    quant = Mock(return_value=(values, scales))
+    namespace = {
+        "torch": SimpleNamespace(uint8="uint8"),
+        "_pool_weighted": pool,
+        "rotate128": rotate,
+        "per_token_group_quant_int8": quant,
+        "_scatter_indexer_int8_cache": scatter,
+    }
+    function(source, "_scatter_int8_cache", namespace)
+    write = function(source, "write_complete_int8_pools", namespace)
+
+    write(cache, keys, gates, ape, slots, 4, 128)
+
+    pool.assert_called_once_with(keys, gates, ape, 4)
+    rotate.assert_called_once_with(pool.return_value)
+    quant.assert_called_once_with(rotate.return_value, 128)
+    values.view.assert_called_once_with("uint8")
+    scales.view.assert_called_once_with("uint8")
+    scatter.__getitem__.assert_called_once_with((2,))
+    scatter.__getitem__.return_value.assert_called_once_with(
+        values.view.return_value,
+        scales.view.return_value,
+        cache,
+        slots,
+        4,
+        528,
+        2,
+        num_warps=4,
+    )
 
 
 @pytest.mark.requires_runtime
