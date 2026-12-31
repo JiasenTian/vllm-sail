@@ -237,7 +237,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
           ? state_indices[request * state_indices_width + accepted - 1]
           : 0;
   if (source_slot <= 0 || num_tokens > state_indices_width) {
-#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
+#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900 && VLLM_SAIL_PDL_AVAILABLE
     hggcGridDependencySynchronize();
 #endif
     for (int linear = tid; linear < num_tokens * kSliceV; linear += kThreads) {
@@ -259,7 +259,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       value_head * kDimV * kDimK;
   copy_state_chunk<StateT, kChunkV, kDimK, 2>(
       &shared_state[0][0][0], source_state, first_chunk, tid, kThreads);
-#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
+#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900 && VLLM_SAIL_PDL_AVAILABLE
   // The preceding conv updates mixed_qkv, not the recurrent state or metadata.
   // No-op when launched without
   // cudaLaunchAttributeProgrammaticStreamSerialization.
@@ -448,7 +448,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_post_conv_mtp_kernel(
       tokens[t].sum_square = sum_square;
     }
   }
-#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
+#if !defined(__HGGCCC__) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
   // Sum the partial sums of squares of all CTAs in the cluster via DSMEM.
   if constexpr (SplitV > 1) {
     cg::cluster_group cluster = cg::this_cluster();

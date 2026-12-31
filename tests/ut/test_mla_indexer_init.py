@@ -32,6 +32,8 @@ def builder_factory(modules, patch_utils_module):
         capability=89,
         text_heads=32,
         kpool=1,
+        model_type="glm5_next_text",
+        drafts=0,
         max_tokens=4096,
     ):
         calls = []
@@ -50,16 +52,22 @@ def builder_factory(modules, patch_utils_module):
                 self.num_sms = 3
                 self.scheduler_metadata_buffer = NS(shape=("upstream",))
                 self.vllm_config = NS(
+                    num_speculative_tokens=drafts,
+                    attention_config=NS(
+                        resolve_indexer_kv_dtype=lambda default: default
+                    ),
                     scheduler_config=NS(max_num_batched_tokens=max_tokens),
                     model_config=NS(
                         hf_config=NS(model_type="multimodal_wrapper"),
                         hf_text_config=NS(
+                            model_type=model_type,
                             index_n_heads=text_heads,
                             index_head_dim=128,
                             index_kpool=kpool,
                         ),
                     ),
                 )
+                self.use_flattening = provider._use_flattening(self.vllm_config)
 
             @staticmethod
             def _split_indexer_prefill_chunks(*args, **kwargs):
@@ -99,6 +107,7 @@ def builder_factory(modules, patch_utils_module):
             DSA_INDEXER_KV_DTYPES=("fp8", "mxfp4"),
             get_paged_mqa_logits_metadata=lambda *args, **kwargs: None,
             dsa_indexer_uses_fp4=lambda config: False,
+            _use_flattening=lambda config: False,
             _supports_flattened_device_query_lens=lambda: "upstream-query-lengths",
             _supports_varlen_paged_mqa_logits=lambda: True,
         )
@@ -118,6 +127,7 @@ def builder_factory(modules, patch_utils_module):
             for name in (
                 "_supports_varlen_paged_mqa_logits",
                 "_supports_flattened_device_query_lens",
+                "_use_flattening",
             )
         }
         upstream_chunker = Builder._split_indexer_prefill_chunks
@@ -164,8 +174,9 @@ def test_fused_mqa_topk_schema_does_not_select_sm100_on_ppu(
         {
             "current_platform": NS(
                 is_cuda=lambda: True,
-                is_device_capability_family=lambda family: capability // 10
-                == family // 10,
+                is_device_capability_family=lambda family: (
+                    capability // 10 == family // 10
+                ),
             ),
             "torch": NS(ops=NS(_C=Ops())),
         },
@@ -228,6 +239,57 @@ def test_glm_kpool_metadata_matches_padded_query_heads(builder_factory):
     builder = builder_cls("config")
     assert builder.indexer_n_head == 32
     assert builder.indexer_q_head_dim == 128
+
+
+@pytest.mark.parametrize("drafts", [1, 2, 3, 4])
+def test_v900_kpool_uses_per_query_fp8_rows(builder_factory, drafts):
+    builder_cls, _ = builder_factory(
+        ppu=True, fp4=False, capability=90, kpool=4, drafts=drafts
+    )
+    builder = builder_cls("config")
+    assert builder.use_flattening is True
+    assert builder.supports_varlen is False
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"ppu": False},
+        {"capability": 80},
+        {"drafts": 0},
+        {"kpool": 1},
+        {"kpool": None},
+        {"model_type": "glm_moe_dsa"},
+        {"model_type": "deepseek_v4"},
+    ],
+)
+def test_v900_kpool_preserves_other_layouts(builder_factory, overrides):
+    opts = dict(ppu=True, fp4=False, capability=90, kpool=4, drafts=3)
+    builder_cls, _ = builder_factory(**{**opts, **overrides})
+    assert builder_cls("config").use_flattening is False
+
+
+@pytest.mark.parametrize("fp4,kpool,upstream", [(True, 4, False), (False, 1, True)])
+def test_kpool_layout_fallback_delegates(modules, fp4, kpool, upstream):
+    modules(
+        "vllm.platforms",
+        current_platform=NS(
+            is_ppu=lambda: True, is_device_capability=lambda c: c == 90
+        ),
+    )
+    calls = []
+    layout = function(
+        PATCH,
+        "_use_flattening",
+        {
+            "_upstream_use_flattening": lambda cfg: calls.append(cfg) or upstream,
+            "dsa_indexer_uses_fp4": lambda cfg: fp4,
+        },
+    )
+    text = NS(model_type="glm5_next_text", index_kpool=kpool)
+    cfg = NS(model_config=NS(hf_text_config=text), num_speculative_tokens=3)
+    assert layout(cfg) is upstream
+    assert calls == [cfg]
 
 
 def test_non_ppu_constructor_is_left_untouched(builder_factory):

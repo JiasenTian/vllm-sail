@@ -17,6 +17,10 @@
 #include <type_traits>
 #include "step5_dsa/common.h"
 
+// A multi-architecture wheel needs the host registration and the ppu_15
+// device code. Other device passes cannot assemble tc02 matrix loads.
+#if !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150
+
 /***************************************************************************************************
  * Copyright (c) 2022-2026, T-HEAD (SHANGHAI) SEMICONDUCTOR CO., LTD. All rights
  * reserved. Copyright (c) 2017 - 2024 NVIDIA CORPORATION & AFFILIATES. All
@@ -1851,3 +1855,4 @@ TORCH_LIBRARY_FRAGMENT(_ppu_C, m) {
 TORCH_LIBRARY_IMPL(_ppu_C, CUDA, m) {
   m.impl("step5_dsa_fp8_prefill", &step5_dsa_fp8::forward);
 }
+#endif  // !defined(__HGGC_ARCH__) || __HGGC_ARCH__ == 150

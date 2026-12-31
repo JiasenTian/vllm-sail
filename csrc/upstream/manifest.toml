@@ -231,6 +231,8 @@ REGISTER_EXTENSION(_upstream_moe_C)"""
 [overlay.replace_text."csrc/gdn/fused_gdn_decode_16bit_kernel.cu"]
 # Keep the aligned state write without the CUDA-only streaming cache hint.
 "  // Evict-first store: every verified token writes a full state slot that is\n  // rarely reused immediately, so default writes evict prefetched source\n  // states.\n  __stcs(reinterpret_cast<uint4*>(state),\n         make_uint4(words[0], words[1], words[2], words[3]));" = "  *reinterpret_cast<uint4*>(state) =\n      make_uint4(words[0], words[1], words[2], words[3]);"
+# HGGC uses ordinary stream ordering. Do not emit unsupported V900 PDL waits.
+"#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900\n  // No-op when launched without" = "#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900 && VLLM_SAIL_PDL_AVAILABLE\n  // No-op when launched without"
 "  if (prefetch_l2 &&" = "#if !defined(__HGGCCC__)\n  if (prefetch_l2 &&"
 "  }\n#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900" = "  }\n#endif\n#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900"
 "  if (enable_pdl) {" = "#if !defined(__HGGCCC__)\n  if (enable_pdl) {"
@@ -240,6 +242,8 @@ REGISTER_EXTENSION(_upstream_moe_C)"""
 # wait_all includes committing outstanding copies before waiting for all groups.
 # Keep upstream's double buffer, block barriers and CUDA PTX branch unchanged.
 [overlay.replace_text."csrc/gdn/fused_gdn_decode_kernel.cu"]
+"#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900\n    hggcGridDependencySynchronize();" = "#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900 && VLLM_SAIL_PDL_AVAILABLE\n    hggcGridDependencySynchronize();"
+"#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900\n  // The preceding conv updates mixed_qkv" = "#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900 && VLLM_SAIL_PDL_AVAILABLE\n  // The preceding conv updates mixed_qkv"
 "  hggcLaunchAttribute attributes[2]{};" = "#if defined(__HGGCCC__)\n  // 810E and M890 select SplitV=1 and use ordinary stream ordering.\n  kernel<<<grid, kThreads, token_smem_bytes, stream>>>(args...);\n  return hggcGetLastError();\n#else\n  hggcLaunchAttribute attributes[2]{};"
 "  return hggcLaunchKernelEx(&config, kernel, args...);" = "  return hggcLaunchKernelEx(&config, kernel, args...);\n#endif"
 "#include <hggc_runtime.h>" = "#include <hggc_runtime.h>\n#if defined(__HGGCCC__)\n#include <hggc_pipeline_primitives.h>\n#endif"
@@ -250,6 +254,7 @@ REGISTER_EXTENSION(_upstream_moe_C)"""
 
 # PPU builds launch the GDN decode kernel without cluster attributes, so
 # SplitV > 1 (cluster DSMEM reduction) is gated off on HGGC.
+"#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900\n  // Sum the partial sums of squares" = "#if !defined(__HGGCCC__) && defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900\n  // Sum the partial sums of squares"
 "int choose_split_v(int num_blocks, int cta_smem_bytes, int major, int num_sms,\n                   int device) {\n  if (major < 9) {\n    return 1;\n  }\n  int sm_smem_bytes = 0;\n" = "int choose_split_v(int num_blocks, int cta_smem_bytes, int major, int num_sms,\n                   int device) {\n  if (major < 9) {\n    return 1;\n  }\n#if defined(__HGGCCC__)\n  // PPU launches this kernel without cluster attributes (see the ordinary\n  // launch branch in launch_split), so the SplitV > 1 cluster DSMEM\n  // reduction must stay inactive; keep the single-CTA split.\n  // TODO(ppu_17): revisit together with V900 cluster/DSMEM validation.\n  return 1;\n#endif\n  int sm_smem_bytes = 0;\n"
 
 

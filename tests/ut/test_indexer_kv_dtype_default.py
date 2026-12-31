@@ -73,6 +73,7 @@ def installed_indexer(modules, patch_utils_module):
             DeepseekV32IndexerMetadata=type("DeepseekV32IndexerMetadata", (), {}),
             get_paged_mqa_logits_metadata=lambda *args, **kwargs: None,
             dsa_indexer_uses_fp4=upstream,
+            _use_flattening=lambda config: False,
             _supports_flattened_device_query_lens=lambda: False,
             _supports_varlen_paged_mqa_logits=lambda: False,
             DSA_INDEXER_KV_DTYPES=("fp8", "mxfp4"),

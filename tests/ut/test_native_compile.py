@@ -270,6 +270,88 @@ def test_gdn_native_binding_guards_are_enabled_by_the_build(tmp_path):
             assert 'ops.impl("fused_gdn_decode_post_conv_mtp"' in result.stdout
 
 
+@pytest.mark.parametrize("arch", [None, 100, 150, 170])
+def test_step5_fp8_prefill_is_limited_to_tc02_devices(arch):
+    source = (ROOT / "csrc/plugin/step5/step5_dsa_fp8_prefill.hg").read_text()
+    unit = re.sub(r"^#include[^\n]*", "", source, flags=re.MULTILINE)
+    args = [_tool("c++"), "-E", "-P", "-x", "c++"]
+    if arch is not None:
+        args.append(f"-D__HGGC_ARCH__={arch}")
+    result = subprocess.run([*args, "-"], input=unit, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert ("ppu.tc02.ldmatrix" in result.stdout) == (arch in (None, 150))
+    assert ("TORCH_LIBRARY_IMPL(_ppu_C" in result.stdout) == (arch in (None, 150))
+
+
+@pytest.mark.parametrize("version", [200000, 300000])
+def test_sail_cub_namespaces_and_reduction_operators(tmp_path, version):
+    (tmp_path / "cub").mkdir()
+    (tmp_path / "cub/util_namespace.cuh").write_text(
+        f"#define SAIL_CUB_VERSION {version}\n"
+        "#define SAIL_CUB_NS_QUALIFIER ::sail::cub\n"
+        "namespace sail { namespace cub { struct Scan {};"
+        + ("struct Sum {}; struct Max {};" if version < 300000 else "")
+        + "} namespace thrust {struct T {};} namespace cooperative_groups {struct G {};} }\n"
+    )
+    if version >= 300000:
+        (tmp_path / "hggc/std").mkdir(parents=True)
+        (tmp_path / "hggc/std/functional").write_text(
+            "namespace hggc::std { template<class=void> struct plus {}; }\n"
+        )
+        (tmp_path / "hggc/functional").write_text(
+            "namespace hggc { template<class=void> struct maximum {}; }\n"
+        )
+    unit = tmp_path / "check.cpp"
+    unit.write_text(
+        '#include "ppu_kernel_compat.h"\n'
+        "cub::Scan scan; cub::Sum sum; cub::Max maximum;\n"
+        "thrust::T t; cooperative_groups::G group;\n"
+    )
+    _run(
+        [
+            _tool("c++"),
+            "-std=c++17",
+            "-fsyntax-only",
+            "-I",
+            str(tmp_path),
+            "-I",
+            str(ROOT / "csrc"),
+            str(unit),
+        ]
+    )
+
+
+def test_gdn_v900_uses_ordinary_stream_launch_without_pdl_or_clusters():
+    """Preprocess both shipped kernels with the real V900 capability gates."""
+    compiler = _tool("c++")
+    compat = (ROOT / "csrc/ppu_compat.h").read_text()
+    for name in ("fused_gdn_decode_kernel.hg", "fused_gdn_decode_16bit_kernel.hg"):
+        source = (ROOT / "csrc/upstream/gdn" / name).read_text()
+        unit = re.sub(
+            r"^#include[^\n]*", "", compat + "\n" + source, flags=re.MULTILINE
+        )
+        result = subprocess.run(
+            [
+                compiler,
+                "-E",
+                "-P",
+                "-x",
+                "c++",
+                "-D__HGGCCC__",
+                "-D__HGGC_ARCH__=170",
+                "-",
+            ],
+            input=unit,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "kernel<<<grid, kThreads," in result.stdout
+        assert "hggcGridDependencySynchronize" not in result.stdout
+        assert "hggcLaunchKernelEx" not in result.stdout
+        assert "cg::this_cluster" not in result.stdout
+
+
 def test_gdn_hg_helpers_commit_and_wait_for_pipeline_copies(tmp_path):
     """Exercise generated adapters against a deferred-copy SDK test double."""
     compiler = _tool("c++")

@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     VLLM_SAIL_ENABLE_FP8_TO_INT8: bool = False
     VLLM_SAIL_OPT_PER_TOKEN_FP8: bool = False
     VLLM_SAIL_FUSE_SHARED_SILU_FP8: bool = False
+    VLLM_SAIL_GLM5NEXT_MHC_SPLIT_K: bool = False
     VLLM_SAIL_KPOOL_DECODE_LOGITS: str = "paged"
     VLLM_SAIL_KPOOL_MAX_DENSE_POOLS: int = 1 << 21
     VLLM_SAIL_QSA_KERNEL: str = "auto"
@@ -805,6 +806,15 @@ ENVIRONMENT_SPECS: tuple[EnvSpec, ...] = (
             "Use exact per-token FP32 output scales per WV group instead of "
             "packed per-32 UE8M0 scales in fused V4.1 attention; requires "
             "Zhenwu M890 (capability 8.9) and a compatible `flash_mla` wheel."
+        ),
+    ),
+    _bool_spec(
+        "VLLM_SAIL_GLM5NEXT_MHC_SPLIT_K",
+        section="GLM-5-Next mHC",
+        default=False,
+        description=(
+            "Enable measured DeepGEMM split-K for GLM-5.3-Flash mHC prenorm "
+            "on PPU 1.7. Set before worker startup. Unsupported splits use one."
         ),
     ),
     # -- GLM-5-Next kpool --------------------------------------------------

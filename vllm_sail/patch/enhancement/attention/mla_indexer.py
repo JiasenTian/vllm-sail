@@ -228,6 +228,34 @@ patch(
 
 
 _upstream_uses_fp4 = _indexer_module.dsa_indexer_uses_fp4
+_upstream_use_flattening = _indexer_module._use_flattening
+
+
+@patch(
+    _MODULE,
+    "_use_flattening",
+    reason=(
+        "V900 reports SM90 but GLM KPool FP8 paged logits need one row per "
+        "query even when CUDA would select native multi-token verification."
+    ),
+    remove_when="The indexer uses the platform's KPool query-layout capability.",
+)
+def _use_flattening(vllm_config) -> bool:
+    """Keep graph selection and the decode metadata builder on the same layout."""
+    from vllm.platforms import current_platform
+
+    if current_platform.is_ppu() and current_platform.is_device_capability(90):
+        text = getattr(vllm_config.model_config, "hf_text_config", None)
+        if (
+            getattr(text, "model_type", None) == "glm5_next_text"
+            and (getattr(text, "index_kpool", 1) or 1) > 1
+            and vllm_config.num_speculative_tokens > 0
+            and not dsa_indexer_uses_fp4(vllm_config)
+        ):
+            # Expand causal lengths and block rows together. The original
+            # per-request counts still drive the batched KPool tail update.
+            return True
+    return _upstream_use_flattening(vllm_config)
 
 
 @patch(

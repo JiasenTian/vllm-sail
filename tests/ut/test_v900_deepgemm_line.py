@@ -60,6 +60,7 @@ MODERN_NAMES = (
 )
 V900_NAMES = (
     "ppu0017_fp8_gemm_nt",
+    "ppu0017_fp8_fp4_gemm_nt",
     "ppu0017_m_grouped_bf16_gemm_nt_masked",
     "ppu0017_fp8_m_grouped_gemm_nt_masked",
     "ppu0017_m_grouped_fp8_gemm_nt_fused",
@@ -71,7 +72,7 @@ V900_NAMES = (
 
 
 def _run_lazy_init(
-    *, ppu17: bool, renamed: bool, package_names: tuple[str, ...]
+    *, ppu17: bool, package_names: tuple[str, ...]
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Execute the real ``_lazy_init`` body against a fake deep_gemm package.
 
@@ -91,18 +92,18 @@ def _run_lazy_init(
         "importlib": types.SimpleNamespace(import_module=lambda name: package),
         "has_deep_gemm": lambda: True,
         "is_ppu_17": lambda: ppu17,
-        "dg_has_renamed_entries": lambda: renamed,
         "_deep_gemm_apis": {},
         "DeepGemmQuantScaleFMT": types.SimpleNamespace(init_oracle_cache=lambda: None),
         "_deep_gemm_initialized": False,
     }
+    function(DEEP_GEMM, "dg_has_renamed_entries", namespace)
     function(DEEP_GEMM, "_lazy_init", namespace)()
     return namespace, symbols
 
 
 def test_unified_line_binds_ppu0017_entries_and_nulls_legacy_nopad() -> None:
     namespace, symbols = _run_lazy_init(
-        ppu17=True, renamed=True, package_names=LEGACY_NAMES + MODERN_NAMES + V900_NAMES
+        ppu17=True, package_names=LEGACY_NAMES + MODERN_NAMES + V900_NAMES
     )
     apis = namespace["_deep_gemm_apis"]
     assert namespace["_fp8_gemm_nt_impl"] is symbols["ppu0017_fp8_gemm_nt"]
@@ -138,12 +139,51 @@ def test_unified_line_binds_ppu0017_entries_and_nulls_legacy_nopad() -> None:
     assert namespace["_deep_gemm_initialized"] is True
 
 
+def test_mixed_only_v900_entries_serve_fp8_with_unpacked_scales() -> None:
+    dense = "ppu0017_fp8_fp4_gemm_nt"
+    masked = "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked"
+    names = LEGACY_NAMES + MODERN_NAMES + (dense, masked)
+    ns, symbols = _run_lazy_init(ppu17=True, package_names=names)
+    assert ns["_fp8_gemm_nt_impl"] is symbols[dense]
+    assert ns["_grouped_masked_impl"] is symbols[masked]
+    fn = function(DEEP_GEMM, "dg_has_renamed_entries", ns)
+    assert fn()
+    for wrapper, impl, count in [
+        ("fp8_gemm_nt", "_fp8_gemm_nt_impl", 3),
+        ("fp8_m_grouped_gemm_nt_masked", "_grouped_masked_impl", 5),
+    ]:
+        ns[impl] = lambda *args, **kwargs: (args, kwargs)
+        call = function(DEEP_GEMM, wrapper, ns)
+        args = tuple(object() for _ in range(count))
+        assert call(*args) == (args, {"disable_ue8m0_cast": True})
+        assert call(*args, disable_ue8m0_cast=False) == (
+            args,
+            {"disable_ue8m0_cast": False},
+        )
+
+
+@pytest.mark.parametrize("name", V900_NAMES)
+def test_v900_partial_install_never_binds_generic_dense(name: str) -> None:
+    ns, symbols = _run_lazy_init(ppu17=True, package_names=MODERN_NAMES + (name,))
+    assert ns["dg_has_renamed_entries"]()
+    dense = name in ("ppu0017_fp8_gemm_nt", "ppu0017_fp8_fp4_gemm_nt")
+    masked = name in (
+        "ppu0017_fp8_m_grouped_gemm_nt_masked",
+        "ppu0017_m_grouped_fp8_fp4_gemm_nt_masked",
+    )
+    assert ns["_fp8_gemm_nt_impl"] is (symbols[name] if dense else None)
+    assert ns["_grouped_masked_impl"] is (symbols[name] if masked else None)
+    ns["has_deep_gemm"] = lambda: False
+    assert not ns["dg_has_renamed_entries"]()
+
+
 def test_v900_pre_rename_line_keeps_generic_modern_names() -> None:
     namespace, symbols = _run_lazy_init(
-        ppu17=True, renamed=False, package_names=LEGACY_NAMES + MODERN_NAMES
+        ppu17=True, package_names=LEGACY_NAMES + MODERN_NAMES
     )
     apis = namespace["_deep_gemm_apis"]
     assert namespace["_fp8_gemm_nt_impl"] is symbols["fp8_gemm_nt"]
+    assert not function(DEEP_GEMM, "dg_has_renamed_entries", namespace)()
     assert (
         namespace["_bf16_grouped_masked_impl"]
         is symbols["m_grouped_bf16_gemm_nt_masked"]
@@ -156,7 +196,7 @@ def test_v900_pre_rename_line_keeps_generic_modern_names() -> None:
 
 def test_pre_v900_keeps_legacy_aliases_without_ppu0017_lookups() -> None:
     namespace, symbols = _run_lazy_init(
-        ppu17=False, renamed=True, package_names=LEGACY_NAMES + MODERN_NAMES
+        ppu17=False, package_names=LEGACY_NAMES + MODERN_NAMES + V900_NAMES
     )
     apis = namespace["_deep_gemm_apis"]
     assert namespace["_fp8_gemm_nt_impl"] is symbols["gemm_fp8_fp8_bf16_nt"]
@@ -181,7 +221,7 @@ def test_missing_package_symbols_stay_unavailable() -> None:
     missing = "ppu0017_m_grouped_bf16_gemm_nt_masked"
     names = tuple(n for n in V900_NAMES if n != missing)
     namespace, _ = _run_lazy_init(
-        ppu17=True, renamed=True, package_names=LEGACY_NAMES + MODERN_NAMES + names
+        ppu17=True, package_names=LEGACY_NAMES + MODERN_NAMES + names
     )
     assert namespace["_bf16_grouped_masked_impl"] is None
 

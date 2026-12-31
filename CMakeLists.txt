@@ -196,6 +196,12 @@ set_property(SOURCE csrc/plugin/step5/step5_native_prefill_h16.hg APPEND PROPERT
 ppu_add_extension(_upstream_moe_C SOURCES ${PPU_UPSTREAM_MOE_EXT_SRC})
 
 # Plugin-owned HGGC kernels and stable-ABI bindings, under private _ppu_* namespaces.
+# The optional Step5 FP8 prefill TU embeds ppu.tc02.ldmatrix instructions.
+# They are unavailable on ppu_17. Leave the op absent for V900-only builds
+# so the existing runtime capability check can choose a supported path.
+if(CMAKE_HG_ARCHITECTURES STREQUAL "ppu_17")
+  list(FILTER PPU_PLUGIN_EXT_SRC EXCLUDE REGEX "(^|/)step5_dsa_fp8_prefill[.]hg$")
+endif()
 set_property(SOURCE csrc/plugin/step5/step5_dsa_fp8_prefill.hg PROPERTY COMPILE_OPTIONS
   -O3 --use_fast_math
   -mllvm -ppu-max-vreg-count=256

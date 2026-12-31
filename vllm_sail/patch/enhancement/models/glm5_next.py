@@ -139,6 +139,41 @@ def moe_forward(self, hidden_states, already_sequence_parallel=False):
 if not _unavailable:
     from vllm.models.glm5next.common.model import Glm5NextMoE
 
+    from vllm_sail import envs
+
+    if envs.VLLM_SAIL_GLM5NEXT_MHC_SPLIT_K:
+        from vllm.model_executor.kernels.mhc.tilelang_kernels import (
+            MhcPreBigFuseTileLangKernel,
+        )
+        from vllm.models.glm5next.common.model import Glm5NextForConditionalGeneration
+
+        from vllm_sail.models.glm5_next import mhc_split_k
+
+        _finish = Glm5NextForConditionalGeneration.process_weights_after_loading
+        _warmup_keys = MhcPreBigFuseTileLangKernel.get_warmup_keys
+
+        @patch(
+            "vllm.models.glm5next.common.model",
+            "Glm5NextForConditionalGeneration.process_weights_after_loading",
+            reason="Bind GLM mHC split-K weights before tracing and graph capture.",
+            remove_when="Upstream can register per-model PPU prenorm plans.",
+        )
+        def finish_weights(self):
+            _finish(self)
+            # Upstream may replace Parameters during loading. The inner text
+            # config is also the one used to register the epilogue warmup.
+            lm = self.language_model
+            mhc_split_k.prepare(lm.model, lm.vllm_config)
+
+        @patch(
+            "vllm.model_executor.kernels.mhc.tilelang_kernels",
+            "MhcPreBigFuseTileLangKernel.get_warmup_keys",
+            reason="Warm the same measured splits used by GLM mHC on PPU.",
+            remove_when="Upstream takes platform-specific prenorm split tables.",
+        )
+        def get_warmup_keys(self, vllm_config, **kwargs):
+            return mhc_split_k.warmup_keys(_warmup_keys, self, vllm_config, **kwargs)
+
     _upstream_init_mega_moe_experts = Glm5NextMoE._init_mega_moe_experts
     patch(
         "vllm.models.glm5next.common.model",

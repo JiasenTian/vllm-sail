@@ -213,7 +213,7 @@ __global__ __launch_bounds__(kThreads, kCtasPerSm) void gdn_decode_16bit_kernel(
     asm volatile("prefetch.global.L2 [%0];" : : "l"(prefetch_addr));
   }
 #endif
-#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900
+#if defined(COMPATIBLE_ARCH) && COMPATIBLE_ARCH >= 900 && VLLM_SAIL_PDL_AVAILABLE
   // No-op when launched without
   // cudaLaunchAttributeProgrammaticStreamSerialization.
   hggcGridDependencySynchronize();

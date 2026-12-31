@@ -48,6 +48,7 @@ BOOL_DEFAULTS = {
     "DISABLE_MEGA_GATE": False,
     "MEGA_GATE_VERBOSE": True,
     "DISABLE_MEGA_MHC": False,
+    "GLM5NEXT_MHC_SPLIT_K": False,
     "SPARSE_MLA_FP8_PREFILL": False,
     "USE_TRITON_INT8_QUANT": True,
     "ENABLE_FP8_TO_INT8": False,
