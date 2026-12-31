@@ -9,7 +9,6 @@ from unittest.mock import Mock
 import pytest
 
 from tests.support.modules import load_patch
-from tests.support.source import function
 from vllm_sail.models.glm5_next import mhc_split_k as plan
 
 FLAG = "VLLM_SAIL_GLM5NEXT_MHC_SPLIT_K"
@@ -90,7 +89,9 @@ def test_only_registered_projections_and_measured_shapes(backend):
     assert plan.splits_for(Tensor(64, 16384, dtype="bf16"), fn) == 1
 
 
-@pytest.mark.parametrize("gate", ["flag", "device", "gemm", "api", "version", "shape"])
+@pytest.mark.parametrize(
+    "gate", ["flag", "device", "gemm", "api", "version", "metadata", "shape"]
+)
 def test_unverified_runtime_stays_single_split(backend, monkeypatch, gate):
     b = backend
     if gate == "flag":
@@ -103,6 +104,8 @@ def test_unverified_runtime_stays_single_split(backend, monkeypatch, gate):
         b.dg.tf32_hc_prenorm_gemm = None
     elif gate == "version":
         b.version.return_value = "1.1.0.dev383+unverified"
+    elif gate == "metadata":
+        b.version.side_effect = plan.metadata.PackageNotFoundError("deep_gemm")
     else:
         b.model.config = SimpleNamespace(mhc=True, hidden_size=5120, hc_mult=4)
     plan.prepare(b.model, b.cfg)
@@ -111,25 +114,78 @@ def test_unverified_runtime_stays_single_split(backend, monkeypatch, gate):
         b.version.assert_not_called()
 
 
+def test_no_eligible_projections_preserves_default_warmup(backend):
+    b = backend
+    del b.model.layer.hc_attn_fn
+    b.model.layer.hc_ffn_fn.is_cuda = False
+    plan.prepare(b.model, b.cfg)
+    assert not plan._weights and not plan._models
+    original = Mock(return_value=[])
+    opts = dict(hidden_size=4096, hc_mult=4, include_pre_gemm_splits=True)
+    assert plan.warmup_keys(original, None, b.cfg, **opts) is original.return_value
+    original.assert_called_once_with(None, b.cfg, **opts)
+
+
+@pytest.fixture
+def prenorm(backend, modules):
+    platform = SimpleNamespace(is_ppu=Mock(return_value=True))
+    modules("vllm.platforms", current_platform=platform)
+    modules("vllm.utils.torch_utils", direct_register_custom_op=Mock())
+    modules("vllm_sail.models.glm5_next.mhc_split_k", splits_for=plan.splits_for)
+    fallback = Mock()
+    modules(
+        "vllm.model_executor.kernels.mhc.tilelang_kernels",
+        _HC_PRENORM_GEMM_TILELANG_KERNEL=fallback,
+    )
+
+    def upstream(*args, **kwargs):
+        return args, kwargs
+
+    tilelang = modules(
+        "vllm.model_executor.kernels.mhc.tilelang",
+        _hc_prenorm_gemm_outputs=upstream,
+        mhc_pre_tilelang=Mock(),
+        _mhc_pre_tilelang_fake=Mock(),
+        mhc_fused_post_pre_tilelang=Mock(),
+        _mhc_fused_post_pre_tilelang_fake=Mock(),
+    )
+    load_patch("vllm_sail/patch/enhancement/attention/mhc_tilelang.py")
+    return SimpleNamespace(
+        op=tilelang._hc_prenorm_gemm_outputs, fallback=fallback, platform=platform
+    )
+
+
 @pytest.mark.parametrize("m,split", [*EXPECTED.items(), (65, 1)])
-def test_launch_matches_accumulators(backend, m, split):
+def test_launch_matches_accumulators(backend, prenorm, m, split):
     b = backend
     plan.prepare(b.model, b.cfg)
-    op = function(
-        "vllm_sail/patch/enhancement/attention/mhc_tilelang.py",
-        "_hc_prenorm_gemm_outputs",
-        {
-            "current_platform": SimpleNamespace(is_ppu=lambda: True),
-            "torch": b.torch,
-            "splits_for": plan.splits_for,
-        },
-    )
     x = Tensor(m, 16384, dtype="bf16")
     fn = b.model.layer.hc_attn_fn
-    out, sq = op(x, fn, hidden_size=4096, hc_mult=4)
+    out, sq = prenorm.op(x, fn, hidden_size=4096, hc_mult=4)
     assert out == (split, m, 24) and sq == (split, m)
     b.dg.tf32_hc_prenorm_gemm.assert_called_once_with(x, fn, out, sq, split)
     assert all(c.kwargs["dtype"] == "fp32" for c in b.torch.zeros.call_args_list)
+
+
+def test_tilelang_fallback_ignores_registered_splits(backend, prenorm):
+    b = backend
+    plan.prepare(b.model, b.cfg)
+    x, fn = Tensor(128, 16384, dtype="bf16"), b.model.layer.hc_attn_fn
+    assert plan.splits_for(x, fn) == 32
+    b.dg.is_deep_gemm_supported.return_value = False
+    out, sq = prenorm.op(x, fn, hidden_size=4096, hc_mult=4)
+    assert out == (1, 128, 24) and sq == (1, 128)
+    prenorm.fallback.assert_called_once_with(x, fn, out, sq, 4096, 4)
+    b.dg.tf32_hc_prenorm_gemm.assert_not_called()
+
+
+def test_non_ppu_delegates_before_allocating(backend, prenorm):
+    prenorm.platform.is_ppu.return_value = False
+    args = Tensor(128, 16384, dtype="bf16"), backend.model.layer.hc_attn_fn
+    opts = dict(hidden_size=4096, hc_mult=4, use_tilelang_fallback=False)
+    assert prenorm.op(*args, **opts) == (args, opts)
+    backend.torch.zeros.assert_not_called()
+    backend.dg.is_deep_gemm_supported.assert_not_called()
 
 
 @dataclass(frozen=True)
